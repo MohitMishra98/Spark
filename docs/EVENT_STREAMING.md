@@ -2,54 +2,51 @@
 
 ## 1. Overview & Architectural Motivation
 
-In the Spark architecture, the user's browser observes high-level agent progress: structured task plans, file modifications, status transitions, and streaming responses.
+In the Spark architecture, the user's browser observes high-level agent progress: structured task plans, concise tool execution milestones, batched file artifact updates, HITL approval prompts, status transitions, and retry-safe streaming responses.
 
 However, the agent's execution is **completely decoupled** from the browser's HTTP connection:
-- A run may last 2 hours.
+- A run may last several minutes or hours.
 - A user may close the laptop, switch networks, or experience intermittent disconnects.
 - The worker running the agent has zero knowledge of whether the user is currently online.
 
 To satisfy these requirements, Spark implements a **two-stage event streaming pipeline**:
 
 ```
-┌─────────────────┐       Stream 1 (Internal)      ┌───────────────────┐       Stream 2 (HTTP)      ┌─────────────────┐
-│  Agent Worker   │ ─────────────────────────────► │   Redis Streams   │ ─────────────────────────► │  React Browser  │
-│ (Pydantic / Temp│       XADD run:123:events      │ (Append-Only Log) │        FastAPI SSE         │ (EventSource)   │
-└─────────────────┘                                └───────────────────┘    Last-Event-ID Replay    └─────────────────┘
+┌──────────────────┐     Stream 1 (Internal)    ┌───────────────────┐       Stream 2 (HTTP)      ┌─────────────────┐
+│ FastAPI / Worker │ ─────────────────────────► │   Redis Streams   │ ─────────────────────────► │  React Browser  │
+│ (redis_cmd pool) │    XADD run:123:events     │ (Append-Only Log) │  FastAPI SSE (redis_sse)   │ (fetch SSE)     │
+└──────────────────┘                            └───────────────────┘   Last-Event-ID + PG Fallb.└─────────────────┘
 ```
 
 ---
 
 ## 2. Why Redis Streams (Not Redis Pub/Sub)
 
-A frequent architectural anti-pattern is using Redis Pub/Sub for agent streaming. The table below illustrates why Redis Streams was selected:
-
 | Architectural Metric | Redis Pub/Sub | Redis Streams |
 | :--- | :--- | :--- |
 | **Persistence** | None (Transient). Lost if no subscriber is active. | Persistent append-only log with configurable TTL / maxlen. |
-| **Disconnection Tolerance** | Zero. Events emitted while browser is offline are gone forever. | **Total.** Missed events can be replayed from the exact disconnect timestamp. |
+| **Disconnection Tolerance** | Zero. Events emitted while browser is offline are gone forever. | **Total.** Missed events are replayed from the exact disconnect timestamp. |
 | **Message Ordering** | Best-effort, unindexed. | Strict chronological IDs (`<unix_ms>-<sequence>`). |
-| **Consumer Tracking** | No state tracking. | Consumer groups, read offsets, and pending lists. |
-| **Reconnection Complexity**| High (requires querying PostgreSQL for missed history). | Low (native `XREAD` using client's `Last-Event-ID`). |
+| **Reconnection Replay** | Requires querying PostgreSQL manually for every event. | Native `XREAD` starting strictly after client's `Last-Event-ID`. |
 
 ---
 
-## 3. Redis Stream Key Topology & Operations
+## 3. Redis Stream Key Topology & Noise Control
 
 ### Stream Naming Convention
-For every agent run, a dedicated Redis Stream is created:
+For every agent run, a dedicated user-facing Redis Stream is created:
 ```
 run:<run_id>:events
 ```
-Example: `run:run_9f4c3a1e:events`
 
-### Stream Retention Policy
-To prevent memory leaks while preserving execution records, events are stored with an approximate size cap (`MAXLEN ~ 5000`) and a TTL:
+### Stream Retention & Zero Raw Log / Install Flooding
+1. **No `tool.output` on User SSE Stream:** Raw stdout/stderr chunks are never published to `run:<run_id>:events`. Full command logs live in `/workspace/.spark/logs/` and truncated excerpts in PostgreSQL `tool_executions`.
+2. **Batched Artifact Sync (`workspace.artifacts_synced`):** Package installs (`npm install`, `uv venv`) ignore `DEFAULT_IGNORED_DIRS` (`node_modules`, `.venv`, `.git`, etc.) and emit a single batched `workspace.artifacts_synced` event (tracking `created`, `modified`, and `deleted` paths, capped at 50 paths + `overflow_count`) rather than flooding Redis with thousands of individual events.
+3. **Retention:** `MAXLEN ~ 5000` with `EXPIRE 86400` (24 hours), backed by PostgreSQL fallback once expired.
+
 ```bash
-# Add event to stream with auto-trimming
-XADD run:run_9f4c3a1e:events MAXLEN ~ 5000 * type "assistant.delta" data '{"text": "Hello"}'
-
-# Set 24-hour expiration on the stream key
+# Publish event with timestamp, auto-trimming, and 24-hour TTL
+XADD run:run_9f4c3a1e:events MAXLEN ~ 5000 * type "assistant.delta" timestamp "2026-12-08T07:30:00Z" payload '{"turn_index": 0, "attempt": 1, "text": "Hello"}'
 EXPIRE run:run_9f4c3a1e:events 86400
 ```
 
@@ -60,12 +57,12 @@ EXPIRE run:run_9f4c3a1e:events 86400
 Every event published to Redis and transmitted over SSE follows a standard JSON envelope:
 
 ```typescript
-export interface SparkEvent<T = any> {
-  id: string;          // Redis Stream ID, e.g. "1731751200000-0"
-  run_id: string;      // Unique agent run identifier
-  type: SparkEventType;// Strongly typed event discriminator
-  timestamp: string;   // ISO-8601 UTC timestamp
-  payload: T;          // Strongly typed event payload
+export interface SparkEvent<T = unknown> {
+  id: string;           // Redis Stream ID, e.g. "1731751200000-0"
+  run_id: string;       // Unique agent run identifier
+  type: SparkEventType; // Strongly typed event discriminator
+  timestamp: string;    // ISO-8601 UTC timestamp
+  payload: T;           // Strongly typed event payload
 }
 ```
 
@@ -73,113 +70,183 @@ export interface SparkEvent<T = any> {
 
 | Event Type | Description | Payload Schema |
 | :--- | :--- | :--- |
-| `run.queued` | Run submitted to system, pending worker. | `{ position: number }` |
+| `run.queued` | Published **synchronously by FastAPI** on `POST /api/chats/{id}/runs` **before** calling `start_workflow(...)` so it always precedes worker `agent.status (initializing)`. | `{ queued_at: string }` |
 | `run.started` | Worker picked up workflow and started. | `{ started_at: string, worker_id: string }` |
 | `agent.status` | High-level status update for UI banners. | `{ status: string, message: string }` |
-| `agent.plan` | Generated task plan and milestones. | `{ steps: Array<{ id: int, title: str, status: str }> }` |
-| `assistant.delta` | Incremental LLM markdown token chunks. | `{ text: string }` |
-| `tool.started` | A tool has started executing. | `{ tool: string, params: object }` |
-| `tool.output` | Internal command stdout/stderr chunks (telemetry/audit). | `{ stream: "stdout" \| "stderr", text: string }` |
-| `tool.completed` | Tool execution finished. | `{ tool: string, exit_code: number, duration_ms: number }` |
-| `artifact.created` | New file generated in `/workspace`. | `{ path: string, size_bytes: number }` |
-| `artifact.modified`| Existing file modified via diff/edit. | `{ path: string, replacements: number }` |
-| `approval.required`| Paused waiting for user consent. | `{ step_id: number, command: string, reason: string }` |
-| `run.completed` | Run finished successfully. | `{ summary: string, total_duration_seconds: number }` |
-| `run.failed` | Run terminated with unrecoverable error. | `{ error: string, traceback?: string }` |
+| `agent.plan` | Generated or dynamically revised task milestones. | `{ steps: PlanStepDTO[], revision: number }` |
+| `assistant.turn_started` | Marks the start (or retry) of an assistant turn block. | `{ turn_index: number, attempt: number }` |
+| `assistant.delta` | Incremental LLM markdown token chunk scoped to turn & attempt. | `{ turn_index: number, attempt: number, text: string }` |
+| `assistant.turn_completed` | Marks completion of an assistant turn block. | `{ turn_index: number, attempt: number }` |
+| `tool.started` | Concise start notice. | `{ tool: string, summary: string }` |
+| `tool.completed` | Concise completion notice (`exit_code` is `null` for non-shell tools). | `{ tool: string, exit_code: number \| null, is_error: boolean }` |
+| `workspace.artifacts_synced` | Single batched workspace file update (capped at 50 paths). | `{ created: string[], modified: string[], deleted: string[], overflow_count: number }` |
+| `approval.required` | Paused waiting for user consent (`ApprovalRequiredPayload`). | `{ approval_id: string, step_id: number \| null, tool: string, command: string, reason: string }` |
+| `approval.resolved` | Clears pending approval modal across live & replayed sessions. | `{ approval_id: string, decision: "approved" \| "rejected" \| "timed_out" \| "cancelled" }` |
+| `run.completed` | Terminal event: run finished successfully. | `{ summary: string }` |
+| `run.failed` | Terminal event: run terminated with error. | `{ error: string }` |
+| `run.cancelled` | Terminal event: run cancelled by user, timeout, or teardown. | `{ reason: string }` |
 
 ---
 
-## 5. FastAPI SSE Implementation
+## 5. FastAPI SSE Implementation (Dedicated Pools & Short-Lived DB Sessions)
 
-FastAPI handles the SSE connection, consumes from Redis Streams using `XREAD`, and streams chunks to the client using `EventSourceResponse` (`sse-starlette`):
+FastAPI separates Redis into **two isolated pools** inside `lifespan`:
+- **`app.state.redis_cmd` (`max_connections=100`):** Reserved strictly for fast non-blocking `XADD`, idempotency checks, and short reads.
+- **`app.state.redis_sse` (`max_connections=2000`):** Dedicated exclusively to blocking `XREAD(..., block=5000)` SSE connections so hundreds of open browser tabs never starve `POST /api/chats/{id}/runs`.
+
+Additionally, `stream_run_events` **never** holds a `Depends(get_db)` session across the lifetime of the SSE stream: it opens a short-lived DB session only for the initial ownership check (closed before returning `EventSourceResponse`) and opens a brief session inside the generator at most once every ~30 seconds (6 idle `XREAD` cycles) as a fallback check.
 
 ```python
 """
-spark/api/routes/events.py
-FastAPI Server-Sent Events (SSE) router reading from Redis Streams.
+spark/core/lifespan.py & spark/api/routes/events.py
+Isolated Redis pools (command vs blocking SSE), short-lived DB checks,
+complete SparkEvent envelopes (with timestamp), and rich PostgreSQL fallbacks.
 """
 
 import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import AsyncGenerator
-from fastapi import APIRouter, Request, HTTPException, Header
+from uuid import UUID
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from redis.asyncio import ConnectionPool, Redis
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
-import redis.asyncio as aioredis
+from spark.api.deps import get_current_user, get_sse_redis
 from spark.core.config import settings
+from spark.db.session import async_session_factory
+from spark.models.db import User
 
 router = APIRouter(prefix="/api/runs", tags=["Events"])
 
 
+@asynccontextmanager
+async def lifespan(app):
+    cmd_pool = ConnectionPool.from_url(settings.REDIS_URL, max_connections=100, decode_responses=True)
+    sse_pool = ConnectionPool.from_url(settings.REDIS_URL, max_connections=2000, decode_responses=True)
+    app.state.redis_cmd = Redis(connection_pool=cmd_pool)
+    app.state.redis_sse = Redis(connection_pool=sse_pool)
+    try:
+        yield
+    finally:
+        await app.state.redis_cmd.aclose()
+        await app.state.redis_sse.aclose()
+        await cmd_pool.disconnect()
+        await sse_pool.disconnect()
+
+
+def _build_pg_fallback_event(run_id: UUID, status: str, summary: str | None, event_id: str) -> dict:
+    terminal_type = f"run.{status}"
+    payload = (
+        {"summary": summary or ""}
+        if status == "completed"
+        else {"reason": summary or "Cancelled"}
+        if status == "cancelled"
+        else {"error": summary or "Run failed"}
+    )
+    return {
+        "id": event_id,
+        "run_id": str(run_id),
+        "type": terminal_type,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": payload,
+    }
+
+
 @router.get("/{run_id}/events")
 async def stream_run_events(
-    run_id: str,
+    run_id: UUID,
     request: Request,
     last_event_id: str = Header(default="0", alias="Last-Event-ID"),
+    current_user: User = Depends(get_current_user),
+    redis_sse: Redis = Depends(get_sse_redis),
 ) -> EventSourceResponse:
     """
-    Server-Sent Events endpoint streaming real-time agent execution events.
-    Supports reconnection and automatic event replay via 'Last-Event-ID'.
+    Authorized SSE endpoint:
+    - Uses short-lived DB session (closed before EventSourceResponse returns).
+    - Uses dedicated redis_sse pool isolated from fast redis_cmd operations.
+    - Emits complete SparkEvent JSON including timestamp.
     """
-    redis_client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
-    stream_key = f"run:{run_id}:events"
+    async with async_session_factory() as db:
+        run_record = await db.get_run_for_user(run_id=run_id, user_id=current_user.id)
 
-    # Verify run exists
-    stream_exists = await redis_client.exists(stream_key)
-    if not stream_exists:
-        # Check database if run is older or archived
-        raise HTTPException(status_code=404, detail="Run not found or event stream expired.")
+    if run_record is None:
+        raise HTTPException(status_code=404, detail="Run not found.")
+
+    stream_key = f"run:{run_id}:events"
+    stream_exists = await redis_sse.exists(stream_key)
+    initial_status = run_record.status
+    initial_summary = run_record.summary
 
     async def event_generator() -> AsyncGenerator[ServerSentEvent, None]:
+        if not stream_exists and initial_status in ("completed", "failed", "cancelled"):
+            synthetic = _build_pg_fallback_event(run_id, initial_status, initial_summary, "pg-fallback-0")
+            yield ServerSentEvent(id="pg-fallback-0", event=synthetic["type"], data=json.dumps(synthetic))
+            return
+
         current_last_id = last_event_id if last_event_id else "0"
+        idle_cycles = 0
 
-        try:
-            while True:
-                # Disconnect check
-                if await request.is_disconnected():
-                    break
+        while True:
+            if await request.is_disconnected():
+                break
 
-                # XREAD blocks up to 5000ms waiting for new messages
-                response = await redis_client.xread(
-                    streams={stream_key: current_last_id},
-                    count=100,
-                    block=5000,
-                )
+            response = await redis_sse.xread(
+                streams={stream_key: current_last_id},
+                count=100,
+                block=5000,
+            )
 
-                if not response:
-                    # Send periodic SSE keepalive comment to avoid proxy timeouts
-                    yield ServerSentEvent(comment="keepalive")
-                    continue
-
-                for _, messages in response:
-                    for msg_id, data in messages:
-                        current_last_id = msg_id
-                        event_type = data.get("type", "message")
-                        payload_raw = data.get("payload", "{}")
-
-                        event_data = {
-                            "id": msg_id,
-                            "run_id": run_id,
-                            "type": event_type,
-                            "payload": json.loads(payload_raw),
-                        }
-
-                        yield ServerSentEvent(
-                            id=msg_id,
-                            event=event_type,
-                            data=json.dumps(event_data),
+            if not response:
+                idle_cycles += 1
+                # Check PostgreSQL only every ~30s (6 idle cycles) with an immediate close
+                if idle_cycles >= 6:
+                    idle_cycles = 0
+                    async with async_session_factory() as db:
+                        latest = await db.get_run_status(run_id=run_id)
+                    if latest and latest.status in ("completed", "failed", "cancelled"):
+                        fallback = _build_pg_fallback_event(
+                            run_id, latest.status, latest.summary, "pg-fallback-poll"
                         )
+                        yield ServerSentEvent(
+                            id="pg-fallback-poll",
+                            event=fallback["type"],
+                            data=json.dumps(fallback),
+                        )
+                        return
 
-                        # Terminate stream on completion or failure
-                        if event_type in ("run.completed", "run.failed"):
-                            return
+                yield ServerSentEvent(comment="keepalive")
+                continue
 
-        finally:
-            await redis_client.close()
+            idle_cycles = 0
+            for _, messages in response:
+                for msg_id, data in messages:
+                    current_last_id = msg_id
+                    event_type = data.get("type", "message")
+                    payload_raw = data.get("payload", "{}")
+                    timestamp = data.get("timestamp") or datetime.now(timezone.utc).isoformat()
+
+                    event_data = {
+                        "id": msg_id,
+                        "run_id": str(run_id),
+                        "type": event_type,
+                        "timestamp": timestamp,
+                        "payload": json.loads(payload_raw),
+                    }
+
+                    yield ServerSentEvent(
+                        id=msg_id,
+                        event=event_type,
+                        data=json.dumps(event_data),
+                    )
+
+                    if event_type in ("run.completed", "run.failed", "run.cancelled"):
+                        return
 
     return EventSourceResponse(
         event_generator(),
         headers={
             "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # Disables Nginx buffering for instant delivery
+            "X-Accel-Buffering": "no",
         },
     )
 ```
@@ -192,43 +259,37 @@ async def stream_run_events(
 sequenceDiagram
     autonumber
     actor Browser as React Frontend
-    participant Nginx as Nginx Proxy
-    participant FastAPI as FastAPI SSE
+    participant FastAPI as FastAPI (redis_cmd / redis_sse)
+    participant PG as PostgreSQL
     participant Redis as Redis Streams
 
-    Note over Browser,Redis: Initial Session
+    Note over Browser,Redis: Synchronous Run Creation & Initial Stream
+    Browser->>FastAPI: POST /api/chats/{chat_id}/runs
+    FastAPI->>PG: SELECT ... FOR UPDATE + INSERT agent_runs (queued)
+    FastAPI->>Redis: XADD run:123:events {type: "run.queued"} (before start_workflow)
+    Note over FastAPI: StartWorkflow(AgentWorkflow) [on failure: mark failed + XADD run.failed]
+    FastAPI-->>Browser: 202 Accepted { run_id: "123" }
+
     Browser->>FastAPI: GET /api/runs/123/events (Last-Event-ID: 0)
-    Redis-->>FastAPI: Events 1001, 1002, 1003
-    FastAPI-->>Browser: Event id: 1001\nEvent id: 1002\nEvent id: 1003
+    FastAPI->>PG: Short-lived AuthZ check (closes immediately)
+    FastAPI->>Redis: Blocking XREAD on redis_sse pool
+    Redis-->>FastAPI: run.queued, agent.plan, assistant.delta...
+    FastAPI-->>Browser: SSE frames with timestamp & id
 
     Note over Browser: Browser closed / WiFi drops
-    Note over Redis: Agent Worker continues emitting events 1004, 1005, 1006
+    Note over Redis: Worker emits approval.required -> approval.resolved -> assistant.delta
 
     Note over Browser,Redis: Reconnection Session (10 minutes later)
     Browser->>FastAPI: GET /api/runs/123/events (Last-Event-ID: 1003)
     FastAPI->>Redis: XREAD STREAMS run:123:events 1003
-    Redis-->>FastAPI: Replay missed events 1004, 1005, 1006
-    FastAPI-->>Browser: Event id: 1004\nEvent id: 1005\nEvent id: 1006
-    Note over Browser: UI catch-up complete, live stream resumes
-    Redis-->>FastAPI: Live event 1007
-    FastAPI-->>Browser: Event id: 1007
+    Redis-->>FastAPI: Replay missed events including approval.resolved
+    FastAPI-->>Browser: Replay stream resumes seamlessly
 ```
-
-1. **Client Stores Last ID:** The browser tracks the `id` of each received SSE frame.
-2. **Standard Header:** Upon reconnection, `EventSource` automatically sends `Last-Event-ID: <id>` in the request header.
-3. **No Duplicate Processing:** `XREAD` only returns messages with IDs strictly greater than `<id>`.
-4. **Seamless Resume:** Missed milestones, logs, and token chunks are flushed immediately to the frontend.
 
 ---
 
 ## 7. Transparent Sandboxing: Zero Terminal Exposure
 
-A defining architectural principle of Spark is that **code execution and shell mechanics are completely transparent to the user**. The user interface contains no terminal emulator, prompt, or raw command console.
-
-- **Zero Terminal in UI:** Users never see or interact with a terminal. All shell operations (running scripts, installing packages, compilation) occur autonomously inside the isolated backend sandbox.
-- **High-Level UI Streaming:** The user interface focuses entirely on high-level deliverables:
-  - Structured task plan milestones (`agent.plan`) with progress spinners and checkmarks.
-  - Informative status notifications (`agent.status`).
-  - Generated files, diffs, and code artifacts rendered in the Monaco editor (`artifact.created` / `artifact.modified`).
-  - Streaming conversational explanations and answers (`assistant.delta`).
-- **Telemetry & Audit Logging:** While `tool.output` events are captured in Redis Streams and persisted in PostgreSQL (`tool_executions`) for system auditing, debugging, and agent error correction, they are deliberately decoupled from user rendering. The user simply asks the agent to perform tasks and receives the completed results.
+- **Zero Terminal in UI:** Users never see or interact with a terminal. All shell operations occur transparently inside the isolated sandbox.
+- **High-Signal UI Streaming:** The frontend renders dynamic task plan milestones (`agent.plan`), retry-safe per-turn markdown responses (`assistant.turn_started`, `assistant.delta`, `assistant.turn_completed`), batched artifact updates (`workspace.artifacts_synced`), and HITL approval dialogs (`approval.required` / `approval.resolved`).
+- **Offloaded Command Telemetry:** Full command stdout/stderr lives in `/workspace/.spark/logs/` and truncated audit excerpts in PostgreSQL (`tool_executions`).

@@ -36,7 +36,7 @@ Following comprehensive architectural analysis (detailed in [gemini.chat.md](./g
 │ Agent Intelligence   │ Pydantic AI + Pydantic AI Harness                        │
 │ Code Sandbox         │ E2B (Phase 1) / gVisor & Firecracker microVMs (Phase 2)  │
 │ Database             │ PostgreSQL 16+ (SQLModel / SQLAlchemy Async)             │
-│ Workspace Storage    │ Persistent Cloud Volumes (EFS/Ceph/CSI) + S3 Backups     │
+│ Workspace Storage    │ WorkspaceStorage (Phase 1: E2B+S3; Phase 2: CSI/EFS+S3)  │
 │ Observability        │ OpenTelemetry + Logfire / Jaeger                         │
 └──────────────────────┴──────────────────────────────────────────────────────────┘
 ```
@@ -87,36 +87,34 @@ flowchart TB
 
     subgraph DurableCoordination["Coordination & Durable Storage Tier"]
         TemporalServer["Temporal Server Cluster\n(Frontend, History, Matching, DB)"]
-        Postgres[("PostgreSQL 16+\n(Users, Workspaces, Runs, Metadata)")]
-        RedisCore[("Redis Cluster\n(Streams, Locks, Cache)")]
+        Postgres[("PostgreSQL 16+\n(Users, Chats, 1:1 Workspaces, Runs)")]
+        RedisCore[("Redis Cluster\n(Streams, Cache)")]
     end
 
-    subgraph AgentWorkerTier["Agent Execution Tier (Worker Nodes)"]
-        TemporalWorker["Temporal Worker Process"]
-        WorkflowDef["Agent Orchestration Workflow"]
-        Activities["Temporal Activities"]
-        PydanticAIEngine["Pydantic AI Agent Core"]
-        Harness["Pydantic AI Harness\n(Coder, Planning, Memory, SubAgents)"]
-        LLMProvider["LLM APIs (Anthropic Claude 3.5, OpenAI GPT-4o, Gemini 1.5 Pro)"]
+    subgraph AgentWorkerTier["Agent Execution Tier (Two-Queue Temporal Workers)"]
+        AgentQueueWorker["Agent Queue Worker (spark-agent-queue)"]
+        SandboxQueueWorker["Sandbox I/O Worker (spark-sandbox-io-queue)"]
+        WorkflowDef["Turn-by-Turn AgentWorkflow"]
+        PydanticAIEngine["Stateless Pydantic AI Core"]
+        Harness["Pydantic AI Harness\n(Coder, Dynamic Plan, Compaction)"]
+        LLMProvider["Config-Driven LLMs\n(Claude Sonnet, GPT-4.1, Gemini 2.5 Pro)"]
     end
 
     subgraph SandboxTier["Isolated Execution Sandbox Tier"]
-        SandboxController["Sandbox Manager (E2B / microVM Controller)"]
+        SandboxController["Sandbox Manager (E2B / Firecracker)"]
         
-        subgraph TenantA["Tenant Workspace A Sandbox"]
-            VM_A["MicroVM / gVisor Container A"]
-            Shell_A["Shell (bash/zsh)"]
-            PyEnv_A["Python / Node / Tools"]
-            Mount_A["/workspace (Mounted Volume A)"]
+        subgraph ChatA["Chat A (Dedicated 1:1 Sandbox)"]
+            VM_A["MicroVM / gVisor Container A\n(non-root sparkuser)"]
+            Mount_A["/workspace (Chat A Workspace)"]
         end
 
-        subgraph TenantB["Tenant Workspace B Sandbox"]
-            VM_B["MicroVM / gVisor Container B"]
-            Mount_B["/workspace (Mounted Volume B)"]
+        subgraph ChatB["Chat B (Dedicated 1:1 Sandbox)"]
+            VM_B["MicroVM / gVisor Container B\n(non-root sparkuser)"]
+            Mount_B["/workspace (Chat B Workspace)"]
         end
         
-        StoragePool[("Persistent Storage Engine\n(NFS / Ceph / AWS EFS)")]
-        ObjectStore[("Object Storage\n(AWS S3 / MinIO)")]
+        ObjectStore[("Object Storage (S3 / MinIO)\n(Phase 1 Snapshots & Idle File Browsing)")]
+        StoragePool[("CSI / NFS / Ceph Volumes\n(Phase 2 Direct Mounts)")]
     end
 
     %% Client communication
@@ -128,36 +126,39 @@ flowchart TB
     AuthMiddleware --> Policy
 
     %% Gateway to Coordination
-    FastAPI_App -->|Write Metadata / Run Records| Postgres
+    FastAPI_App -->|Write Metadata & Sync Run Status| Postgres
+    FastAPI_App -->|Publish run.queued & Read SSE| RedisCore
     FastAPI_App -->|Start Workflow Execution| TemporalServer
-    SSE_Service -->|Read / Replay Stream via XREAD| RedisCore
+    SSE_Service -->|Dedicated redis_sse Pool XREAD| RedisCore
 
     %% Durable Workflow Execution
-    TemporalServer <-->|Poll Tasks / Dispatch| TemporalWorker
-    TemporalWorker --> WorkflowDef
-    WorkflowDef --> Activities
-    Activities --> PydanticAIEngine
+    TemporalServer <-->|Poll spark-agent-queue| AgentQueueWorker
+    TemporalServer <-->|Poll spark-sandbox-io-queue| SandboxQueueWorker
+    AgentQueueWorker --> WorkflowDef
+    WorkflowDef --> PydanticAIEngine
     PydanticAIEngine --> Harness
     Harness <-->|Prompts / Streaming Completions| LLMProvider
     
     %% Worker to Coordination & Sandboxes
-    Activities -->|Publish Typed Events: XADD| RedisCore
-    Activities -->|Update Run Status / Results| Postgres
-    Activities -->|RPC: Execute Command / Filesystem| SandboxController
+    AgentQueueWorker -->|Publish Typed Events: XADD| RedisCore
+    AgentQueueWorker -->|Sync Run State, Cost, History| Postgres
+    SandboxQueueWorker -->|RPC: Execute Tool / Manifest Diff| SandboxController
 
     %% Sandbox Management
     SandboxController --> VM_A
     SandboxController --> VM_B
-    Mount_A <--> StoragePool
-    Mount_B <--> StoragePool
-    SandboxController -->|Snapshots & Artifact Exports| ObjectStore
+    VM_A <-->|WorkspaceStorage Hydrate & Snapshot| ObjectStore
+    VM_B <-->|WorkspaceStorage Hydrate & Snapshot| ObjectStore
+    Mount_A -.->|Phase 2 Mount| StoragePool
+    Mount_B -.->|Phase 2 Mount| StoragePool
+    FastAPI_App -->|Read-Only File Tree When Suspended| ObjectStore
 ```
 
 ---
 
 ## 4. End-to-End Execution Flow
 
-When a user submits a prompt (e.g., *"Download the sales CSV, clean it, write a Python script to compute moving averages, and generate charts"*), the execution moves across decoupled services through the sequence illustrated below:
+When a user submits a prompt (e.g., *"Download the sales CSV, clean it, write a Python script to compute moving averages, and generate charts"*), execution moves across decoupled services through a turn-by-turn durable loop:
 
 ```mermaid
 sequenceDiagram
@@ -167,66 +168,57 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant Redis as Redis Streams
     participant Temporal as Temporal Cluster
-    participant Worker as Agent Worker
-    participant PydanticAI as Pydantic AI Core
+    participant AgentW as Agent Worker (spark-agent-queue)
+    participant SandboxW as Sandbox Worker (spark-sandbox-io-queue)
     participant Sandbox as Execution Sandbox
 
-    User->>API: POST /api/runs (conversation_id, prompt)
-    Note over API: Fast validation & token check
+    User->>API: POST /api/chats/{chat_id}/runs (prompt)
+    Note over API: SELECT ... FOR UPDATE on chats,<br/>ensure no active run & resolve 1:1 workspace
     API->>DB: INSERT INTO agent_runs (status='queued')
-    API->>Temporal: StartWorkflow(AgentWorkflow, run_id, prompt)
+    API->>Redis: XADD run:run_abc123:events {type: "run.queued"}
+    API->>Temporal: StartWorkflow(AgentWorkflow) [try/except -> mark failed + XADD run.failed + 503]
     API-->>User: HTTP 202 Accepted { run_id: "run_abc123" }
 
-    User->>API: GET /api/runs/run_abc123/events (SSE)
-    Note over API,Redis: Subscribes to Redis Stream 'run:run_abc123:events'
+    User->>API: GET /api/runs/run_abc123/events (SSE via dedicated redis_sse pool)
+    Redis-->>API: XREAD returns queued & live events
+    API-->>User: SSE: data: {"type": "run.queued"}
 
-    Temporal->>Worker: Dispatch Workflow Task
-    Worker->>Redis: XADD run:run_abc123:events {type: "run.started"}
-    Redis-->>API: Read event
-    API-->>User: SSE: data: {"type": "run.started"}
+    Temporal->>AgentW: Start AgentWorkflow & sync DB status='initializing'
+    AgentW->>SandboxW: Dispatch initialize_sandbox_activity (spark-sandbox-io-queue)
+    SandboxW->>Sandbox: Hydrate /workspace from WorkspaceStorage
+    SandboxW-->>AgentW: Sandbox ready
 
     rect rgb(240, 248, 255)
-        Note over Worker,PydanticAI: Phase 1: Planning Activity
-        Worker->>PydanticAI: Generate Plan(prompt)
-        PydanticAI->>Worker: Structured Plan (4 steps)
-        Worker->>Redis: XADD run:run_abc123:events {type: "agent.plan", payload: [...]}
-        Redis-->>API: Read event
-        API-->>User: SSE: data: {"type": "agent.plan"}
+        Note over AgentW,Sandbox: Turn 1: Inference -> Dynamic Plan -> Safe Tool
+        AgentW->>DB: Load history & pending DeferredToolResults via history_ref
+        AgentW->>AgentW: run_llm_turn_activity (assistant.turn_started/delta/turn_completed, update_plan)
+        AgentW->>Redis: XADD run:run_abc123:events {type: "agent.plan"}
+        AgentW->>DB: Idempotent absolute totals (prompt/completion tokens & cost_usd)
+        AgentW->>AgentW: Inspect tool policy (requires_human_approval?)
+        AgentW->>SandboxW: Dispatch execute_sandbox_tool_activity (spark-sandbox-io-queue)
+        SandboxW->>Redis: XADD {type: "tool.started"}
+        SandboxW->>Sandbox: Run command (stdout/stderr offloaded to .spark/logs/)
+        SandboxW->>Sandbox: Filtered manifest diff (created/modified/deleted; ignores node_modules/.venv/.git/.spark)
+        SandboxW->>DB: Sync artifacts (upsert/delete) & record tool_executions
+        SandboxW->>Redis: XADD {type: "workspace.artifacts_synced"} & {type: "tool.completed"}
     end
 
     rect rgb(255, 250, 240)
-        Note over Worker,Sandbox: Phase 2: Tool Execution Activity
-        Worker->>Sandbox: Provision / Ensure Warm Sandbox(workspace_id)
-        Worker->>PydanticAI: Execute Step 1 (download CSV)
-        PydanticAI->>Sandbox: execute_command("curl -sO https://.../sales.csv")
-        Sandbox-->>Worker: Stream stdout/stderr
-        Worker->>Redis: XADD run:run_abc123:events {type: "tool.output", text: "..."}
-        Redis-->>API: Read event
-        API-->>User: SSE: data: {"type": "tool.output"}
-        Sandbox-->>PydanticAI: Exit code: 0, Output: Downloaded 15.2MB
-    end
-
-    rect rgb(245, 255, 245)
-        Note over Worker,Sandbox: Phase 3: Code Writing & Execution
-        Worker->>PydanticAI: Write Python script
-        PydanticAI->>Sandbox: write_file("analyze.py", content)
-        PydanticAI->>Sandbox: execute_command("python analyze.py")
-        Sandbox-->>PydanticAI: Output: Generated charts/moving_avg.png
-        Worker->>Redis: XADD run:run_abc123:events {type: "artifact.created", path: "charts/moving_avg.png"}
-        Redis-->>API: Read event
-        API-->>User: SSE: data: {"type": "artifact.created"}
+        Note over AgentW,Sandbox: Turn 2: Code Writing & Analysis (Full Context Continuity)
+        AgentW->>DB: Load updated history_ref (includes Turn 1 DeferredToolResults)
+        AgentW->>AgentW: run_llm_turn_activity -> write_file & execute_command("python analyze.py")
+        AgentW->>SandboxW: Execute tool activities + filtered manifest diff
+        SandboxW->>DB: Sync charts/moving_avg.png in artifacts
+        SandboxW->>Redis: XADD {type: "workspace.artifacts_synced", created: ["charts/moving_avg.png"], modified: [], deleted: []}
     end
 
     rect rgb(255, 245, 255)
-        Note over Worker,User: Phase 4: Final Synthesis & Completion
-        Worker->>PydanticAI: Synthesize final response
-        PydanticAI-->>Worker: Stream response tokens
-        Worker->>Redis: XADD run:run_abc123:events {type: "assistant.delta", text: "..."}
-        Redis-->>API: Read event
-        API-->>User: SSE: data: {"type": "assistant.delta"}
-        Worker->>DB: UPDATE agent_runs (status='completed')
-        Worker->>Redis: XADD run:run_abc123:events {type: "run.completed"}
-        Redis-->>API: Read event
+        Note over AgentW,User: Final Turn: Best-Effort Snapshot & Guaranteed DB Sync
+        AgentW->>AgentW: run_llm_turn_activity -> stream final assistant.delta
+        AgentW->>SandboxW: Best-effort snapshot_workspace_activity (try/except)
+        AgentW->>DB: UPDATE agent_runs (status='completed', finished_at=NOW())
+        AgentW->>Redis: XADD run:run_abc123:events {type: "run.completed"}
+        Redis-->>API: Forward event
         API-->>User: SSE: data: {"type": "run.completed"}
     end
 ```
@@ -235,7 +227,7 @@ sequenceDiagram
 
 ## 5. The Three Tiers of State
 
-A fundamental insight from the Spark architecture design is that **Agent Memory**, **Execution State**, and **Workspace Persistence** must never be conflated. They represent three distinct lifecycles and require different storage mechanisms:
+A fundamental insight from the Spark architecture design is that **Chat Memory**, **Execution State**, and **Workspace Persistence** must never be conflated. They represent three distinct lifecycles and require different storage mechanisms:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -243,53 +235,44 @@ A fundamental insight from the Spark architecture design is that **Agent Memory*
 ├───────────────────────┬──────────────────────────┬──────────────────────────┤
 │ State Category        │ Concrete Examples        │ Authoritative Store      │
 ├───────────────────────┼──────────────────────────┼──────────────────────────┤
-│ 1. Conversation       │ User prompts, assistant  │ PostgreSQL               │
-│    Memory             │ responses, summary notes │                          │
+│ 1. Chat Memory &      │ Append-only UI messages, │ PostgreSQL (messages +   │
+│    Agent Checkpoint   │ overwriteable ModelMsgs  │ chat_agent_state) + S3   │
 ├───────────────────────┼──────────────────────────┼──────────────────────────┤
-│ 2. Agent Execution    │ Current step, tool call  │ Temporal Workflow History│
-│    State              │ history, retry count     │                          │
+│ 2. Agent Execution    │ Active turn loop, signals│ Temporal Workflow History│
+│    State              │ approvals, retry state   │ + PostgreSQL Sync        │
 ├───────────────────────┼──────────────────────────┼──────────────────────────┤
-│ 3. Workspace State    │ Downloaded files, git    │ Persistent Volumes       │
-│                       │ repos, installed packages│ (Block/NFS) + S3 Backups │
+│ 3. Workspace State    │ Downloaded files, git    │ WorkspaceStorage         │
+│    (1:1 per Chat)     │ repos, packages, scripts │ (Phase 1: E2B+S3; P2:CSI)│
 └───────────────────────┴──────────────────────────┴──────────────────────────┘
 ```
 
-1. **Conversation Memory (PostgreSQL):**
-   Stores messages, user profiles, conversation threads, and token compaction summaries. This state is queried by the API Gateway to display chat history when a user logs in.
-2. **Agent Execution State (Temporal):**
-   Stores the live execution state of an ongoing run. If a worker fails, Temporal replays this state to recreate local variables, tool invocation results, and decision points. Once a run finishes, this state becomes immutable history.
-3. **Workspace State (Persistent Storage):**
-   Stores the physical filesystem files created by or provided to the agent. This state lives independently of the sandbox container. When a sandbox is destroyed after 15 minutes of idle time, the workspace storage remains untouched, ready to be remounted to a new sandbox for the next execution.
+1. **Chat Memory & Externalized `history_ref` (PostgreSQL + S3):**
+   Stores chats, user profiles, append-only UI-visible `messages`, and overwriteable `chat_agent_state` checkpoints (full `ModelMessage` + `DeferredToolResults` histories, avoiding $O(N^2)$ duplication in `messages`). Temporal passes only lightweight `history_ref` pointers between activities, keeping Temporal payloads compact while preserving full context across sequential turns.
+2. **Agent Execution State (Temporal + PostgreSQL Sync):**
+   Temporal manages durable turn/activity replay, `asyncio` task cancellation (`task.cancel()`), and bounded HITL pauses (24h timeout), while dedicated activities idempotently write cumulative status, `plan`, `pending_approval`, and absolute token/cost totals to PostgreSQL (with best-effort snapshots in `finally` ensuring DB cleanup always executes).
+3. **Workspace State (`WorkspaceStorage`, 1:1 per Chat):**
+   Stores the physical filesystem files created inside a chat. In Phase 1 (E2B), workspaces combine E2B sandbox pause/resume with S3 snapshots (allowing read-only UI file browsing while suspended with zero cold boot, and discarding paused VMs if users edit files via Monaco while suspended); in Phase 2, self-hosted sandboxes attach CSI/Ceph/EFS volumes backed by S3 snapshots.
 
 ---
 
-## 6. Multi-User Concurrency & Workspace Isolation
+## 6. 1:1 Chat-to-Workspace Isolation & Sequential Execution
 
-Spark is built from the ground up as a multi-tenant platform. Multi-user execution is governed by two core rules:
-
-### A. Tenant Isolation Across Users
-- Every user belongs to their own isolated security boundary.
-- User A's agent runs in **Sandbox A** with **Workspace Storage A**.
-- User B's agent runs in **Sandbox B** with **Workspace Storage B**.
-- Sandboxes run inside distinct microVMs/namespaces with no shared network interfaces, strictly prohibited from discovering or contacting each other.
-
-### B. Concurrency Control Within the Same Workspace
-What happens if User A starts two runs simultaneously in the same workspace (or the agent triggers parallel tasks)?
+Spark is built around a strict **Chat-Owned 1:1 Workspace** domain model:
 
 ```
-Workspace A
-    │
-    ▼
-[Redis Distributed Lock with Fencing Token]
-    │
-    ├── Job 1 (Active: Holds Fencing Token #101) ──► Allowed to write to /workspace
-    └── Job 2 (Waiting in Queue)                  ──► Blocked until Job 1 releases lock
+User
+ ├── Chat A ──(1:1)──► Workspace A (Sandbox A + Storage Volume A)
+ └── Chat B ──(1:1)──► Workspace B (Sandbox B + Storage Volume B)
 ```
 
-- **Approach A (Baseline / Phase 1): Workspace-Level Mutex Lock.**
-  A distributed lock with renewal heartbeats and a monotonically increasing **fencing token** (stored in Redis or PostgreSQL) ensures that only one write execution modifies a workspace at any time. If Run 2 is requested while Run 1 is active, Run 2 is queued.
-- **Approach B (Advanced / Phase 3): Copy-on-Write Workspace Branches.**
-  For true parallel multi-agent development within one workspace, the system creates copy-on-write volume snapshots or Git worktrees. Agents work in isolated branches and merge changes back to the main workspace upon completion.
+### A. Strict 1:1 Ownership & Safe Deletion Ordering
+- Every chat owns **one single dedicated workspace** strongly bound to that chat (`workspaces.chat_id UNIQUE NOT NULL REFERENCES chats(id) ON DELETE CASCADE`).
+- **No Shared Workspaces:** Multiple chats can never access or share the same workspace. Even two chats created by the same user operate inside completely separate sandboxes and storage spaces.
+- **Ordered Cloud Teardown (`Lock & Mark -> Teardown -> Delete`):** When a user deletes a chat (`DELETE /api/chats/{chat_id}`), FastAPI locks the chat row (`SELECT ... FOR UPDATE`), marks `chats.status = 'deleting'` and `workspaces.status = 'deleting'`, and launches `ChatTeardownWorkflow`—which gracefully signals `cancel_run` (waiting 15–30s before falling back to `terminate()`), re-reads authoritative `sandbox_id`/`storage_ref` from PostgreSQL, destroys the sandbox/S3/volume storage, and executes `DELETE FROM chats` **only as the final activity**.
+
+### B. Sequential Execution Per Chat (Zero Lock Contention)
+- Within any single chat, execution is strictly sequential: **at most one active run operates on a chat at a time** (enforced by PostgreSQL's `idx_one_active_run_per_chat` unique partial index on non-terminal `agent_runs`).
+- Because a workspace is bound `1:1` to a single chat and never runs multiple concurrent jobs, concurrent runs targeting the same workspace **cannot occur**—eliminating distributed Redis workspace locks, fencing tokens, and copy-on-write branching.
 
 ---
 
@@ -313,7 +296,7 @@ A foundational design tenet of Spark is that **code execution and shell environm
 
 A primary user requirement is that browser tabs are completely decoupled from agent runs:
 
-1. **Fire-and-Observe:** The browser sends `POST /api/runs`, gets a `run_id`, and opens an SSE stream.
+1. **Fire-and-Observe:** The browser sends `POST /api/chats/{chat_id}/runs`, gets a `run_id`, and opens an SSE stream.
 2. **Client Disconnection:** If the user closes the laptop lid or suffers network loss, the FastAPI SSE connection closes cleanly. The Temporal workflow and Agent Worker continue running completely unaware of the browser's absence.
 3. **Event Buffering:** All emitted events are appended to the Redis Stream `run:<run_id>:events` with retention policies (e.g., 24 hours).
 4. **Client Reconnection:** When the user reopens the app:
@@ -331,6 +314,6 @@ Detailed specifications for each component are located in the referenced documen
 - **[Temporal Workflow Architecture](./TEMPORAL_WORKFLOWS.md):** Deep-dive on workflow definitions, activity timeouts, idempotency keys, and human-in-the-loop approvals.
 - **[Pydantic AI Agent Architecture](./AGENT_PYDANTIC_AI.md):** System prompt structures, type-safe tools, Pydantic AI Harness integration, and context compaction.
 - **[Redis Streams & SSE Streaming Protocol](./EVENT_STREAMING.md):** Stream key topology, consumer logic, typed event schemas, and reconnect protocols.
-- **[Sandbox Isolation & Security](./SANDBOX_AND_SECURITY.md):** E2B, gVisor, Firecracker comparisons, network egress filtering, transparent execution boundary, and persistent volume management.
+- **[Sandbox Isolation & Security](./SANDBOX_AND_SECURITY.md):** E2B, gVisor, Firecracker comparisons, network egress filtering, transparent execution boundary, 1:1 chat-to-workspace isolation, and cascade deletion.
 - **[API Contracts & Database Schemas](./API_AND_DATABASE.md):** Complete PostgreSQL relational schema, FastAPI routes, and Pydantic DTO models.
 - **[Frontend Architecture](./FRONTEND_DESIGN.md):** React 19 component hierarchy, custom SSE stream hooks, Monaco code editor, task plan milestones, and transparent terminal-free workspace.
