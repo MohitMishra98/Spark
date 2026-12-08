@@ -3,9 +3,10 @@ import { Menu, X } from 'lucide-react';
 
 interface NavbarProps {
   onOpenAccess: () => void;
+  onOpenWorkspace?: () => void;
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ onOpenAccess }) => {
+export const Navbar: React.FC<NavbarProps> = ({ onOpenAccess, onOpenWorkspace }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
@@ -48,7 +49,15 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenAccess }) => {
         </nav>
 
         {/* Right CTA */}
-        <div className="hidden md:flex items-center gap-4">
+        <div className="hidden md:flex items-center gap-3">
+          {onOpenWorkspace && (
+            <button
+              onClick={onOpenWorkspace}
+              className="text-xs font-medium text-zinc-200 hover:text-white bg-[#121824] hover:bg-[#1a2232] border border-[#232e42] px-3.5 py-2 rounded-md transition-colors"
+            >
+              Open Workspace
+            </button>
+          )}
           <button
             onClick={onOpenAccess}
             className="text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 px-4 py-2 rounded-md transition-colors shadow-sm shadow-blue-600/30"
@@ -100,7 +109,18 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenAccess }) => {
           >
             FAQ
           </a>
-          <div className="pt-2">
+          <div className="pt-2 space-y-2">
+            {onOpenWorkspace && (
+              <button
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onOpenWorkspace();
+                }}
+                className="w-full py-2.5 rounded-md bg-[#141c2a] hover:bg-[#1c2638] border border-[#232e42] text-zinc-100 font-semibold text-xs transition-colors text-center"
+              >
+                Open Workspace
+              </button>
+            )}
             <button
               onClick={() => {
                 setMobileMenuOpen(false);
