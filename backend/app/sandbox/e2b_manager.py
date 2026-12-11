@@ -92,6 +92,71 @@ class E2BSandboxInstance(SandboxInstance):
         self.workspace_root = workspace_root.rstrip("/") or "/workspace"
         self._tasks: dict[str, asyncio.Task[SandboxToolResult]] = {}
         self._remote_handles: dict[str, Any] = {}
+        self._initialized: bool = False
+
+    async def ensure_initialized(self) -> None:
+        """
+        Ensure `self.user` (e.g. `sparkuser`) and `self.workspace_root` (`/workspace`)
+        exist and are writable inside the E2B microVM.
+
+        Allows E2B's default base template (which ships only with `root` and `user`)
+        to work out of the box when no custom `E2B_TEMPLATE` is configured.
+        """
+        if self._initialized:
+            return
+
+        check_cmd = (
+            f"test -d {shlex.quote(self.workspace_root)} "
+            f"&& test -w {shlex.quote(self.workspace_root)}"
+        )
+        try:
+            code, _, _ = await self._run_cmd(check_cmd, cwd="/", timeout=15)
+            if code == 0:
+                self._initialized = True
+                return
+        except Exception:
+            pass
+
+        bootstrap_cmd = (
+            f"id -u {shlex.quote(self.user)} >/dev/null 2>&1 "
+            f"|| useradd -m -s /bin/bash {shlex.quote(self.user)}; "
+            f"mkdir -p {shlex.quote(self.workspace_root)} && "
+            f"chown -R {shlex.quote(self.user)}:{shlex.quote(self.user)} {shlex.quote(self.workspace_root)}"
+        )
+        try:
+            res = await self._sbx.commands.run(
+                bootstrap_cmd,
+                cwd="/",
+                user="root",
+                timeout=30,
+            )
+            if int(getattr(res, "exit_code", 0)) == 0:
+                self._initialized = True
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+        # Fallback for templates that restrict root: create workspace as default `user`
+        for candidate_user in ("user", None):
+            try:
+                kwargs: dict[str, Any] = {"cwd": "/", "timeout": 15}
+                if candidate_user is not None:
+                    kwargs["user"] = candidate_user
+                res = await self._sbx.commands.run(
+                    f"mkdir -p {shlex.quote(self.workspace_root)}",
+                    **kwargs,
+                )
+                if int(getattr(res, "exit_code", 0)) == 0:
+                    if candidate_user is not None:
+                        self.user = candidate_user
+                    self._initialized = True
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
 
     async def _run_cmd(
         self,
@@ -759,6 +824,7 @@ class E2BSandboxManager(SandboxManager):
                     sandbox_id=str(getattr(remote, "sandbox_id", authoritative_id)),
                     status="warm_ready",
                 )
+                await inst.ensure_initialized()
                 self._instances[inst.sandbox_id] = inst
                 return inst
 
@@ -769,6 +835,7 @@ class E2BSandboxManager(SandboxManager):
             sandbox_id=str(getattr(remote, "sandbox_id", f"e2b-{uuid.uuid4().hex[:8]}")),
             status="warm_ready",
         )
+        await inst.ensure_initialized()
         await self.storage.hydrate_sandbox(chat_id=chat_id, workspace_id=workspace_id, sandbox=inst)
         self._instances[inst.sandbox_id] = inst
         return inst

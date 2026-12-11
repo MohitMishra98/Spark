@@ -400,3 +400,74 @@ async def test_local_workspace_storage_single_pass_manifest_and_backfill(
 
     content, _, _ = await adapter.read_file(ws_id, "local://ws", None, "suspended", "a/b/c.py")
     assert content == "print(1)\n"
+
+
+@pytest.mark.asyncio
+async def test_e2b_manager_bootstraps_sparkuser_and_workspace_on_default_template() -> None:
+    """
+    Verify E2BSandboxManager bootstraps `sparkuser` and `/workspace` as root when
+    running on E2B's default base template (where neither exists initially).
+    """
+
+    class BaseTemplateCommands:
+        def __init__(self) -> None:
+            self.users = {"root", "user"}
+            self.dirs = {"/", "/tmp", "/home/user"}
+
+        async def run(
+            self,
+            command: str,
+            cwd: str = "/home/user",
+            user: str = "user",
+            timeout: int = 60,
+        ) -> Any:
+            if user not in self.users:
+                raise RuntimeError(f"user '{user}' does not exist")
+            if cwd not in self.dirs:
+                raise RuntimeError(f"cwd '{cwd}' does not exist")
+
+            if "test -d /workspace" in command:
+                return SimpleNamespace(
+                    exit_code=0 if "/workspace" in self.dirs else 1,
+                    stdout="",
+                    stderr="",
+                )
+            if "useradd" in command and user == "root":
+                self.users.add("sparkuser")
+                self.dirs.add("/workspace")
+                return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            if "OUTSIDE:" in command:
+                return SimpleNamespace(exit_code=0, stdout="/workspace/generate_plot.py", stderr="")
+            if "test -e " in command:
+                return SimpleNamespace(exit_code=1, stdout="", stderr="")
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    class BaseTemplateSandbox:
+        def __init__(self) -> None:
+            self.sandbox_id = "e2b-base-1"
+            self.fs: dict[str, bytes] = {}
+            self.commands = BaseTemplateCommands()
+            self.files = FakeE2BFiles(self.fs)
+
+        @classmethod
+        async def create(cls, **kwargs: Any) -> "BaseTemplateSandbox":
+            return cls()
+
+    storage = InMemoryWorkspaceStorage()
+    mgr = E2BSandboxManager(storage=storage, sandbox_cls=BaseTemplateSandbox)
+    inst = await mgr.provision_or_resume_sandbox("chat-base", "ws-base")
+
+    assert "sparkuser" in inst._sbx.commands.users
+    assert "/workspace" in inst._sbx.commands.dirs
+
+    res = await inst.execute_tool(
+        ToolCallRequest(
+            tool_call_id="w-base",
+            tool_name="write_file",
+            args={"path": "generate_plot.py", "content": "print('ok')\n"},
+        ),
+        run_id="r-base",
+        turn_index=0,
+    )
+    assert not res.is_error
+    assert res.output["bytes_written"] == len(b"print('ok')\n")
