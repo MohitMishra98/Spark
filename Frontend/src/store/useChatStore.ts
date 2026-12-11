@@ -58,7 +58,12 @@ interface ChatStoreState {
 
   openOrFocusTab: (path: string) => void;
   setTabLoading: (path: string, isLoading: boolean) => void;
-  setTabContent: (path: string, content: string, saved?: boolean) => void;
+  setTabContent: (
+    path: string,
+    content: string,
+    saved?: boolean,
+    meta?: { mimeType?: string | null; encoding?: string }
+  ) => void;
   setTabError: (path: string, error: string | null) => void;
   setTabSaving: (path: string, isSaving: boolean) => void;
   markTabSaved: (path: string, savedContent: string) => void;
@@ -201,7 +206,7 @@ export const useChatStore = create<ChatStoreState>((set) => ({
       ),
     })),
 
-  setTabContent: (path, content, saved = false) =>
+  setTabContent: (path, content, saved = false, meta) =>
     set((state) => ({
       openTabs: state.openTabs.map((tab) =>
         tab.path === path
@@ -209,6 +214,8 @@ export const useChatStore = create<ChatStoreState>((set) => ({
               ...tab,
               content,
               savedContent: saved ? content : tab.savedContent,
+              mimeType: meta?.mimeType !== undefined ? meta.mimeType : tab.mimeType,
+              encoding: meta?.encoding !== undefined ? meta.encoding : tab.encoding,
               isLoading: false,
               isDeleted: false,
               error: null,

@@ -1,11 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { WorkspaceEditor } from "../components/editor/WorkspaceEditor";
 import { ChatTimeline } from "../components/chat/ChatTimeline";
 import { TaskPlanTimeline } from "../components/plan/TaskPlanTimeline";
 import App from "../App";
 
 describe("Workspace UI components", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   beforeEach(() => {
     window.history.pushState({}, "", "/");
   });
@@ -112,5 +116,70 @@ describe("Workspace UI components", () => {
     fireEvent.click(openButtons[0]);
 
     expect(screen.getByText(/Chats \(1:1 WS\)/i)).toBeTruthy();
+  });
+
+  it("renders base64 image files as an img preview in WorkspaceEditor instead of gibberish text", () => {
+    const samplePngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    render(
+      <WorkspaceEditor
+        openTabs={[
+          {
+            path: "charts/temperature.png",
+            name: "temperature.png",
+            content: samplePngBase64,
+            savedContent: samplePngBase64,
+            mimeType: "image/png",
+            encoding: "base64",
+            isLoading: false,
+            isSaving: false,
+          },
+        ]}
+        activeTabPath="charts/temperature.png"
+        isRunActive={false}
+        onSelectTab={() => {}}
+        onCloseTab={() => {}}
+        onChangeContent={() => {}}
+        onSaveFile={vi.fn().mockResolvedValue(true)}
+      />
+    );
+
+    const img = screen.getByRole("img", { name: "temperature.png" }) as HTMLImageElement;
+    expect(img.src).toBe(`data:image/png;base64,${samplePngBase64}`);
+    expect(screen.queryByLabelText(/Code editor for/i)).toBeNull();
+    expect(screen.getByText("IMAGE PREVIEW")).toBeTruthy();
+  });
+
+  it("renders base64 PDF files in an embedded PDF viewer instead of raw PDF syntax", () => {
+    const samplePdfBase64 = btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+    render(
+      <WorkspaceEditor
+        openTabs={[
+          {
+            path: "docs/questions.pdf",
+            name: "questions.pdf",
+            content: samplePdfBase64,
+            savedContent: samplePdfBase64,
+            mimeType: "application/pdf",
+            encoding: "base64",
+            isLoading: false,
+            isSaving: false,
+          },
+        ]}
+        activeTabPath="docs/questions.pdf"
+        isRunActive={false}
+        onSelectTab={() => {}}
+        onCloseTab={() => {}}
+        onChangeContent={() => {}}
+        onSaveFile={vi.fn().mockResolvedValue(true)}
+      />
+    );
+
+    const frame = screen.getByTitle("questions.pdf") as HTMLIFrameElement;
+    expect(frame.tagName.toLowerCase()).toBe("iframe");
+    expect(frame.getAttribute("src")).toBeTruthy();
+    expect(screen.queryByLabelText(/Code editor for/i)).toBeNull();
+    expect(screen.getByText("PDF PREVIEW")).toBeTruthy();
+    expect(screen.getByText("application/pdf")).toBeTruthy();
   });
 });

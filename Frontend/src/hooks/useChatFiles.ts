@@ -44,7 +44,10 @@ export function useChatFiles(chatId: string | null) {
       try {
         const res = await getFileContent(chatId, filePath);
         if (useChatStore.getState().activeChatId === chatId) {
-          useChatStore.getState().setTabContent(filePath, res.content, true);
+          useChatStore.getState().setTabContent(filePath, res.content, true, {
+            mimeType: res.mime_type,
+            encoding: res.encoding,
+          });
         }
       } catch (err) {
         if (useChatStore.getState().activeChatId === chatId) {
@@ -121,7 +124,10 @@ export function useChatFiles(chatId: string | null) {
         void getFileContent(chatId, tab.path)
           .then((res) => {
             if (useChatStore.getState().activeChatId === chatId) {
-              useChatStore.getState().setTabContent(tab.path, res.content, true);
+              useChatStore.getState().setTabContent(tab.path, res.content, true, {
+                mimeType: res.mime_type,
+                encoding: res.encoding,
+              });
             }
           })
           .catch(() => {

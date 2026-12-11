@@ -348,4 +348,81 @@ describe("useAgentStream", () => {
     store.resetActiveTurnMap("run-B");
     expect(Object.keys(useAgentStore.getState().activeTurnMap)).toHaveLength(0);
   });
+
+  it("clears activeTurnMap after async onCompleted even when parent drops runId on terminal status", async () => {
+    let resolveCompleted!: () => void;
+    const onCompletedPromise = new Promise<void>((resolve) => {
+      resolveCompleted = resolve;
+    });
+
+    const events = [
+      {
+        id: "300-0",
+        run_id: "run-dup",
+        type: "assistant.turn_started",
+        timestamp: "2026-12-08T00:00:01Z",
+        payload: { turn_index: 0, attempt: 1 },
+      },
+      {
+        id: "300-1",
+        run_id: "run-dup",
+        type: "assistant.delta",
+        timestamp: "2026-12-08T00:00:02Z",
+        payload: { turn_index: 0, attempt: 1, text: "Hello from Spark" },
+      },
+      {
+        id: "300-2",
+        run_id: "run-dup",
+        type: "assistant.turn_completed",
+        timestamp: "2026-12-08T00:00:03Z",
+        payload: { turn_index: 0, attempt: 1 },
+      },
+      {
+        id: "300-3",
+        run_id: "run-dup",
+        type: "run.completed",
+        timestamp: "2026-12-08T00:00:04Z",
+        payload: { summary: "Done" },
+      },
+    ]
+      .map((ev) => `id: ${ev.id}\ndata: ${JSON.stringify(ev)}\n\n`)
+      .join("");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(createSseStream([events]), { status: 200 })
+      )
+    );
+
+    useAgentStore.getState().setActiveRun("run-dup", "executing");
+
+    // Simulate SparkWorkspace passing `isStreamTargetActive ? activeRunId : null`
+    const { rerender } = renderHook(
+      ({ targetRunId }: { targetRunId: string | null }) =>
+        useAgentStream({
+          runId: targetRunId,
+          onCompleted: () => onCompletedPromise,
+        }),
+      { initialProps: { targetRunId: "run-dup" as string | null } }
+    );
+
+    await waitFor(() => {
+      expect(useAgentStore.getState().runStatus).toBe("completed");
+    });
+
+    // Parent re-renders with runId=null while onCompleted fetch is still in flight
+    rerender({ targetRunId: null });
+    expect(useAgentStore.getState().activeTurnMap[0]?.text).toBe("Hello from Spark");
+
+    // Once onCompleted resolves, activeTurnMap must still be cleared
+    await act(async () => {
+      resolveCompleted();
+      await onCompletedPromise;
+    });
+
+    await waitFor(() => {
+      expect(Object.keys(useAgentStore.getState().activeTurnMap)).toHaveLength(0);
+    });
+  });
 });

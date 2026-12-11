@@ -189,6 +189,7 @@ class FileContentResponse(BaseModel):
     workspace_id: UUID
     path: str
     content: str
+    encoding: Literal["utf-8", "base64"] = "utf-8"
     size_bytes: int
     mime_type: Optional[str] = None
 

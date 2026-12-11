@@ -354,3 +354,49 @@ async def test_workspace_storage_adapter_protocol_and_local_factory(tmp_path: Pa
 
     await adapter.delete_workspace(ws_id, "local://ws", None)
     assert await adapter.list_files(ws_id, "local://ws", None, "suspended", ".") == []
+
+
+@pytest.mark.asyncio
+async def test_local_workspace_storage_single_pass_manifest_and_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify list_files builds the nested tree in a single list_manifest pass
+    (without O(N_dirs) tar decompression) and backfills missing manifest.json.
+    """
+    adapter = create_workspace_storage(local_root=tmp_path)
+    ws_id = uuid.uuid4()
+
+    await adapter.write_file(ws_id, "local://ws", None, "suspended", "a/b/c.py", "print(1)\n")
+    await adapter.write_file(ws_id, "local://ws", None, "suspended", "a/d.txt", "hello\n")
+    await adapter.write_file(ws_id, "local://ws", None, "suspended", "README.md", "# hi\n")
+
+    manifest_file = tmp_path / "snapshots" / str(ws_id) / "manifest.json"
+    assert manifest_file.exists()
+
+    # Delete manifest.json to simulate a legacy snapshot, then verify backfill via tar headers
+    manifest_file.unlink()
+    list_manifest_calls = 0
+    orig_list_manifest = adapter.backend_storage.list_manifest
+
+    async def counting_list_manifest(workspace_id: str) -> dict[str, int]:
+        nonlocal list_manifest_calls
+        list_manifest_calls += 1
+        return await orig_list_manifest(workspace_id)
+
+    monkeypatch.setattr(adapter.backend_storage, "list_manifest", counting_list_manifest)
+
+    tree = await adapter.list_files(ws_id, "local://ws", None, "suspended", ".")
+    assert list_manifest_calls == 1
+    assert manifest_file.exists()
+    assert [n.name for n in tree] == ["a", "README.md"]
+    assert [c.name for c in tree[0].children] == ["b", "d.txt"]
+    assert [c.path for c in tree[0].children[0].children] == ["a/b/c.py"]
+
+    # Subtree listing also works cleanly
+    sub_tree = await adapter.list_files(ws_id, "local://ws", None, "suspended", "./a")
+    assert [n.name for n in sub_tree] == ["b", "d.txt"]
+
+    content, _, _ = await adapter.read_file(ws_id, "local://ws", None, "suspended", "a/b/c.py")
+    assert content == "print(1)\n"

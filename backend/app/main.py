@@ -17,7 +17,7 @@ from app.db.session import (
     create_db_engine,
     init_db_models,
 )
-from app.redis.pools import RedisPools, create_redis_pools
+from app.redis.pools import RedisPools, create_configured_redis_pools
 from app.redis.streams import RedisStreamPublisher
 from app.services.runner import (
     AgentRunner,
@@ -97,7 +97,7 @@ def create_app(
             app.state.redis_cmd = redis_cmd
             app.state.redis_sse = redis_sse
         else:
-            pools = create_redis_pools()
+            pools = await create_configured_redis_pools()
             app.state.redis_cmd = redis_cmd or pools.redis_cmd
             app.state.redis_sse = redis_sse or pools.redis_sse
 

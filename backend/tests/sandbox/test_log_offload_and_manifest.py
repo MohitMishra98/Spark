@@ -80,6 +80,10 @@ def test_manifest_diffing_tracks_created_modified_deleted_and_ignores_noisy_dirs
     (tmp_path / ".venv" / "lib" / "mod.py").write_text("ignored", encoding="utf-8")
     (tmp_path / ".spark" / "logs").mkdir(parents=True)
     (tmp_path / ".spark" / "logs" / "x.log").write_text("ignored", encoding="utf-8")
+    (tmp_path / ".cache" / "pip").mkdir(parents=True)
+    (tmp_path / ".cache" / "pip" / "wheel.whl").write_text("ignored", encoding="utf-8")
+    (tmp_path / ".local" / "lib").mkdir(parents=True)
+    (tmp_path / ".local" / "lib" / "site.py").write_text("ignored", encoding="utf-8")
 
     after = capture_workspace_manifest(tmp_path)
     deltas = diff_manifests(before, after)

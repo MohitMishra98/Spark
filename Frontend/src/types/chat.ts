@@ -72,6 +72,8 @@ export interface OpenFileTab {
   name: string;
   content: string;
   savedContent: string;
+  mimeType?: string | null;
+  encoding?: string;
   isLoading: boolean;
   isSaving: boolean;
   isDeleted?: boolean;

@@ -145,6 +145,68 @@ def read_entries_from_tar_gz(
     return files
 
 
+def _manifest_from_open_tar(
+    tar: tarfile.TarFile,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+) -> dict[str, int]:
+    """Extract {rel_path: size_bytes} from tar headers without reading file payloads."""
+    file_sizes: dict[str, int] = {}
+    for member in tar:
+        if not member.isfile():
+            continue
+        rel_path = posixpath.normpath(member.name.lstrip("/"))
+        if rel_path in ("", ".") or rel_path.startswith(".."):
+            continue
+        if is_ignored_path(rel_path, ignored_dirs):
+            continue
+        file_sizes[rel_path] = int(member.size)
+    return file_sizes
+
+
+def read_manifest_from_tar_gz(
+    archive_bytes: bytes,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+) -> dict[str, int]:
+    """Read {rel_path: size_bytes} from in-memory gzipped tar headers."""
+    if not archive_bytes:
+        return {}
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+        return _manifest_from_open_tar(tar, ignored_dirs=ignored_dirs)
+
+
+def read_manifest_from_tar_gz_file(
+    archive_path: Path,
+    ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+) -> dict[str, int]:
+    """Read {rel_path: size_bytes} from an on-disk gzipped tar archive."""
+    if not archive_path.exists():
+        return {}
+    with tarfile.open(archive_path, mode="r:gz") as tar:
+        return _manifest_from_open_tar(tar, ignored_dirs=ignored_dirs)
+
+
+def read_single_entry_from_tar_gz_file(
+    archive_path: Path,
+    rel_path: str,
+) -> bytes | None:
+    """Read a single file's bytes from an on-disk gzipped tar archive."""
+    if not archive_path.exists():
+        return None
+    target = posixpath.normpath(rel_path.lstrip("/"))
+    with tarfile.open(archive_path, mode="r:gz") as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            member_path = posixpath.normpath(member.name.lstrip("/"))
+            if member_path == target:
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    return None
+                with extracted:
+                    return extracted.read()
+    return None
+
+
 def build_tar_gz_from_entries(files: dict[str, bytes]) -> bytes:
     """Serialize a relative-path -> bytes mapping into a gzipped tarball."""
     buf = io.BytesIO()
@@ -342,8 +404,7 @@ class S3WorkspaceStorage(WorkspaceStorage):
         sandbox: Any,
     ) -> str:
         archive_bytes = await sandbox.export_tar_bytes()
-        entries = read_entries_from_tar_gz(archive_bytes)
-        manifest = {path: len(content) for path, content in entries.items()}
+        manifest = await asyncio.to_thread(read_manifest_from_tar_gz, archive_bytes)
         await self._put_object_bytes(
             self._archive_key(workspace_id),
             archive_bytes,
@@ -356,43 +417,53 @@ class S3WorkspaceStorage(WorkspaceStorage):
         )
         return self.storage_uri(workspace_id)
 
+    async def list_manifest(self, workspace_id: str) -> dict[str, int]:
+        """Return filtered {rel_path: size_bytes} for the entire workspace in one pass."""
+        manifest_bytes = await self._get_object_bytes(self._manifest_key(workspace_id))
+        if manifest_bytes is not None:
+            return {
+                str(k): int(v)
+                for k, v in json.loads(manifest_bytes.decode("utf-8")).items()
+                if not is_ignored_path(str(k))
+            }
+        archive_bytes = await self._get_object_bytes(self._archive_key(workspace_id))
+        if not archive_bytes:
+            return {}
+        return await asyncio.to_thread(read_manifest_from_tar_gz, archive_bytes)
+
     async def list_files(
         self,
         workspace_id: str,
         path: str = ".",
     ) -> list[WorkspaceFileEntry]:
         rel_dir = _normalize_workspace_rel_path(path)
-        manifest_bytes = await self._get_object_bytes(self._manifest_key(workspace_id))
-        file_sizes: dict[str, int]
-        if manifest_bytes is not None:
-            file_sizes = {
-                str(k): int(v)
-                for k, v in json.loads(manifest_bytes.decode("utf-8")).items()
-                if not is_ignored_path(str(k))
-            }
-        else:
-            archive_bytes = await self._get_object_bytes(self._archive_key(workspace_id))
-            if not archive_bytes:
-                return []
-            entries = read_entries_from_tar_gz(archive_bytes)
-            file_sizes = {k: len(v) for k, v in entries.items()}
+        file_sizes = await self.list_manifest(workspace_id)
         return _filter_entries_for_directory(file_sizes, rel_dir)
 
-    async def read_file(
+    async def read_file_bytes(
         self,
         workspace_id: str,
         path: str,
-    ) -> str:
+    ) -> bytes:
+        """Read raw bytes of a file from the S3 tar snapshot."""
         rel_path = _normalize_workspace_rel_path(path)
         if rel_path == ".":
             raise FileNotFoundError("Cannot read directory '.' as a file.")
         archive_bytes = await self._get_object_bytes(self._archive_key(workspace_id))
         if not archive_bytes:
             raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
-        entries = read_entries_from_tar_gz(archive_bytes)
+        entries = await asyncio.to_thread(read_entries_from_tar_gz, archive_bytes)
         if rel_path not in entries:
             raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
-        return entries[rel_path].decode("utf-8", errors="replace")
+        return entries[rel_path]
+
+    async def read_file(
+        self,
+        workspace_id: str,
+        path: str,
+    ) -> str:
+        data = await self.read_file_bytes(workspace_id, path)
+        return data.decode("utf-8", errors="replace")
 
     async def write_file(
         self,
@@ -414,10 +485,13 @@ class S3WorkspaceStorage(WorkspaceStorage):
 
         # Suspended or no live sandbox: update S3 tarball directly and invalidate paused VM
         archive_bytes = await self._get_object_bytes(self._archive_key(workspace_id))
-        entries = read_entries_from_tar_gz(archive_bytes) if archive_bytes else {}
-        entries[rel_path] = content.encode("utf-8")
-        new_archive = build_tar_gz_from_entries(entries)
-        manifest = {k: len(v) for k, v in entries.items()}
+
+        def _update_tar() -> tuple[bytes, dict[str, int]]:
+            entries = read_entries_from_tar_gz(archive_bytes) if archive_bytes else {}
+            entries[rel_path] = content.encode("utf-8")
+            return build_tar_gz_from_entries(entries), {k: len(v) for k, v in entries.items()}
+
+        new_archive, manifest = await asyncio.to_thread(_update_tar)
 
         await self._put_object_bytes(
             self._archive_key(workspace_id),
@@ -472,6 +546,9 @@ class LocalWorkspaceStorage(WorkspaceStorage):
     def _archive_path(self, workspace_id: str) -> Path:
         return self._workspace_dir(workspace_id) / "latest.tar.gz"
 
+    def _manifest_path(self, workspace_id: str) -> Path:
+        return self._workspace_dir(workspace_id) / "manifest.json"
+
     async def hydrate_sandbox(
         self,
         chat_id: str,
@@ -479,8 +556,11 @@ class LocalWorkspaceStorage(WorkspaceStorage):
         sandbox: Any,
     ) -> None:
         archive_path = self._archive_path(workspace_id)
-        if archive_path.exists():
-            await sandbox.import_tar_bytes(archive_path.read_bytes())
+        archive_bytes = await asyncio.to_thread(
+            lambda: archive_path.read_bytes() if archive_path.exists() else b""
+        )
+        if archive_bytes:
+            await sandbox.import_tar_bytes(archive_bytes)
 
     async def snapshot_from_sandbox(
         self,
@@ -489,11 +569,43 @@ class LocalWorkspaceStorage(WorkspaceStorage):
         sandbox: Any,
     ) -> str:
         ws_dir = self._workspace_dir(workspace_id)
-        ws_dir.mkdir(parents=True, exist_ok=True)
         archive_bytes = await sandbox.export_tar_bytes()
         archive_path = self._archive_path(workspace_id)
-        archive_path.write_bytes(archive_bytes)
+        manifest_path = self._manifest_path(workspace_id)
+
+        def _persist() -> None:
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            manifest = read_manifest_from_tar_gz(archive_bytes)
+            archive_path.write_bytes(archive_bytes)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        await asyncio.to_thread(_persist)
         return str(archive_path)
+
+    async def list_manifest(self, workspace_id: str) -> dict[str, int]:
+        """Return filtered {rel_path: size_bytes} using cached manifest.json without blocking."""
+        archive_path = self._archive_path(workspace_id)
+        manifest_path = self._manifest_path(workspace_id)
+
+        def _load_manifest() -> dict[str, int]:
+            if manifest_path.exists():
+                try:
+                    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    return {
+                        str(k): int(v)
+                        for k, v in raw.items()
+                        if not is_ignored_path(str(k))
+                    }
+                except Exception:
+                    pass
+            if not archive_path.exists():
+                return {}
+            manifest = read_manifest_from_tar_gz_file(archive_path)
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            return manifest
+
+        return await asyncio.to_thread(_load_manifest)
 
     async def list_files(
         self,
@@ -501,28 +613,31 @@ class LocalWorkspaceStorage(WorkspaceStorage):
         path: str = ".",
     ) -> list[WorkspaceFileEntry]:
         rel_dir = _normalize_workspace_rel_path(path)
-        archive_path = self._archive_path(workspace_id)
-        if not archive_path.exists():
-            return []
-        entries = read_entries_from_tar_gz(archive_path.read_bytes())
-        file_sizes = {k: len(v) for k, v in entries.items()}
+        file_sizes = await self.list_manifest(workspace_id)
         return _filter_entries_for_directory(file_sizes, rel_dir)
+
+    async def read_file_bytes(
+        self,
+        workspace_id: str,
+        path: str,
+    ) -> bytes:
+        """Read raw bytes of a single file from the local tar snapshot."""
+        rel_path = _normalize_workspace_rel_path(path)
+        if rel_path == ".":
+            raise FileNotFoundError("Cannot read directory '.' as a file.")
+        archive_path = self._archive_path(workspace_id)
+        data = await asyncio.to_thread(read_single_entry_from_tar_gz_file, archive_path, rel_path)
+        if data is None:
+            raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
+        return data
 
     async def read_file(
         self,
         workspace_id: str,
         path: str,
     ) -> str:
-        rel_path = _normalize_workspace_rel_path(path)
-        if rel_path == ".":
-            raise FileNotFoundError("Cannot read directory '.' as a file.")
-        archive_path = self._archive_path(workspace_id)
-        if not archive_path.exists():
-            raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
-        entries = read_entries_from_tar_gz(archive_path.read_bytes())
-        if rel_path not in entries:
-            raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
-        return entries[rel_path].decode("utf-8", errors="replace")
+        data = await self.read_file_bytes(workspace_id, path)
+        return data.decode("utf-8", errors="replace")
 
     async def write_file(
         self,
@@ -543,11 +658,18 @@ class LocalWorkspaceStorage(WorkspaceStorage):
             return
 
         ws_dir = self._workspace_dir(workspace_id)
-        ws_dir.mkdir(parents=True, exist_ok=True)
         archive_path = self._archive_path(workspace_id)
-        entries = read_entries_from_tar_gz(archive_path.read_bytes()) if archive_path.exists() else {}
-        entries[rel_path] = content.encode("utf-8")
-        archive_path.write_bytes(build_tar_gz_from_entries(entries))
+        manifest_path = self._manifest_path(workspace_id)
+
+        def _update_local() -> None:
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            entries = read_entries_from_tar_gz(archive_path.read_bytes()) if archive_path.exists() else {}
+            entries[rel_path] = content.encode("utf-8")
+            archive_path.write_bytes(build_tar_gz_from_entries(entries))
+            manifest = {k: len(v) for k, v in entries.items()}
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        await asyncio.to_thread(_update_local)
         if invalidate_sandbox_cb is not None:
             await invalidate_sandbox_cb(workspace_id)
 
@@ -557,8 +679,7 @@ class LocalWorkspaceStorage(WorkspaceStorage):
         storage_ref: str | None = None,
     ) -> None:
         ws_dir = self._workspace_dir(workspace_id)
-        if ws_dir.exists():
-            shutil.rmtree(ws_dir)
+        await asyncio.to_thread(lambda: shutil.rmtree(ws_dir) if ws_dir.exists() else None)
 
 
 class InMemoryWorkspaceStorage(WorkspaceStorage):
@@ -586,23 +707,28 @@ class InMemoryWorkspaceStorage(WorkspaceStorage):
         self._snapshots[workspace_id] = await sandbox.export_tar_bytes()
         return f"memory://workspaces/{workspace_id}/latest.tar.gz"
 
+    async def list_manifest(self, workspace_id: str) -> dict[str, int]:
+        """Return filtered {rel_path: size_bytes} from the in-memory archive."""
+        archive = self._snapshots.get(workspace_id)
+        if not archive:
+            return {}
+        return read_manifest_from_tar_gz(archive)
+
     async def list_files(
         self,
         workspace_id: str,
         path: str = ".",
     ) -> list[WorkspaceFileEntry]:
         rel_dir = _normalize_workspace_rel_path(path)
-        archive = self._snapshots.get(workspace_id)
-        if not archive:
-            return []
-        entries = read_entries_from_tar_gz(archive)
-        return _filter_entries_for_directory({k: len(v) for k, v in entries.items()}, rel_dir)
+        file_sizes = await self.list_manifest(workspace_id)
+        return _filter_entries_for_directory(file_sizes, rel_dir)
 
-    async def read_file(
+    async def read_file_bytes(
         self,
         workspace_id: str,
         path: str,
-    ) -> str:
+    ) -> bytes:
+        """Read raw bytes of a file from the in-memory archive."""
         rel_path = _normalize_workspace_rel_path(path)
         if rel_path == ".":
             raise FileNotFoundError("Cannot read directory '.' as a file.")
@@ -612,7 +738,15 @@ class InMemoryWorkspaceStorage(WorkspaceStorage):
         entries = read_entries_from_tar_gz(archive)
         if rel_path not in entries:
             raise FileNotFoundError(f"File '{rel_path}' not found in workspace snapshot.")
-        return entries[rel_path].decode("utf-8", errors="replace")
+        return entries[rel_path]
+
+    async def read_file(
+        self,
+        workspace_id: str,
+        path: str,
+    ) -> str:
+        data = await self.read_file_bytes(workspace_id, path)
+        return data.decode("utf-8", errors="replace")
 
     async def write_file(
         self,

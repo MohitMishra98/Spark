@@ -95,9 +95,21 @@ def _extract_storage_and_manager(
     return resolved_storage, resolved_manager
 
 
-def _serialize_tool_result_for_model(result: SandboxToolResult) -> dict[str, Any]:
+_MAX_MODEL_ARTIFACTS = 20
+
+
+def _serialize_tool_result_for_model(
+    result: SandboxToolResult,
+    max_artifacts: int = _MAX_MODEL_ARTIFACTS,
+) -> dict[str, Any]:
     """Convert SandboxToolResult into a concise JSON-serializable DeferredToolResults entry."""
-    return result.model_dump(mode="json")
+    payload = result.model_dump(mode="json")
+    artifacts = payload.get("artifacts_changed")
+    if isinstance(artifacts, list) and len(artifacts) > max_artifacts:
+        omitted = len(artifacts) - max_artifacts
+        payload["artifacts_changed"] = artifacts[:max_artifacts]
+        payload["artifacts_omitted_count"] = omitted
+    return payload
 
 
 def _truncate_audit_output(result: SandboxToolResult, max_chars: int = 8192) -> str:

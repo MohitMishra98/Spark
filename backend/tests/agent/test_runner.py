@@ -380,3 +380,25 @@ async def test_phase1_executor_hitl_approval_rejection_and_cancellation(tmp_path
     saved_state = persistence2.chat_agent_states[ctx2.chat_id]
     restored = deserialize_messages(saved_state["messages_json"])
     assert find_unresolved_tool_calls(restored) == []
+
+
+def test_serialize_tool_result_for_model_caps_artifacts_changed() -> None:
+    """Ensure model tool return payload caps artifacts_changed at 20 with omitted count."""
+    from app.agent.runner import _MAX_MODEL_ARTIFACTS, _serialize_tool_result_for_model
+    from app.sandbox.models import ArtifactDelta, SandboxToolResult
+
+    deltas = [
+        ArtifactDelta(path=f"out/file_{i}.py", action="created", size_bytes=10)
+        for i in range(35)
+    ]
+    result = SandboxToolResult(
+        output={"exit_code": 0},
+        exit_code=0,
+        artifacts_changed=deltas,
+        is_error=False,
+    )
+    payload = _serialize_tool_result_for_model(result)
+    assert len(payload["artifacts_changed"]) == _MAX_MODEL_ARTIFACTS
+    assert payload["artifacts_omitted_count"] == 15
+    # Original SandboxToolResult remains uncapped for DB/SSE persistence
+    assert len(result.artifacts_changed) == 35

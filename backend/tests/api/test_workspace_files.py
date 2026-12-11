@@ -134,3 +134,73 @@ async def test_workspace_files_and_active_run_edit_lock_409(
                 ws = await db.get(Workspace, workspace_id)
                 assert ws is not None
                 assert ws.sandbox_id is None
+
+
+@pytest.mark.asyncio
+async def test_read_image_file_returns_base64_via_api(
+    db_session_factory,
+    redis_clients,
+    tmp_path,
+) -> None:
+    """Verify binary PNG files are served base64-encoded instead of mangled UTF-8 text."""
+    import base64
+
+    from app.main import create_app
+    from app.sandbox.local_sandbox import LocalSandboxManager
+    from app.sandbox.storage import create_workspace_storage
+
+    adapter = create_workspace_storage(local_root=tmp_path)
+    redis_cmd, redis_sse = redis_clients
+    app = create_app(
+        session_factory=db_session_factory,
+        redis_cmd=redis_cmd,
+        redis_sse=redis_sse,
+        workspace_storage=adapter,
+        auto_init_db=False,
+    )
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xd8\xff\x00binary"
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            alice = await register_and_login(client, email="img@example.com")
+            chat_resp = await client.post("/api/chats", headers=alice["headers"], json={"title": "Images"})
+            assert chat_resp.status_code == 201
+            chat_data = chat_resp.json()
+            chat_id = chat_data["id"]
+            ws_id = chat_data["workspace_id"]
+
+            # Snapshot a real binary PNG into LocalWorkspaceStorage
+            mgr = LocalSandboxManager(base_dir=tmp_path / "sbx", storage=adapter.backend_storage)
+            sbx = await mgr.provision_or_resume_sandbox(chat_id, ws_id)
+            (sbx.workspace_root / "plot.png").write_bytes(png_bytes)
+            await mgr.pause_sandbox(chat_id, ws_id, sbx.sandbox_id)
+
+            resp = await client.get(
+                f"/api/chats/{chat_id}/files/content",
+                params={"path": "plot.png"},
+                headers=alice["headers"],
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["encoding"] == "base64"
+            assert body["mime_type"] == "image/png"
+            assert body["size_bytes"] == len(png_bytes)
+            assert base64.b64decode(body["content"]) == png_bytes
+
+            # ASCII-only PDF must still be returned as base64 with application/pdf
+            pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+            (sbx.workspace_root / "questions.pdf").write_bytes(pdf_bytes)
+            await mgr.pause_sandbox(chat_id, ws_id, sbx.sandbox_id)
+
+            pdf_resp = await client.get(
+                f"/api/chats/{chat_id}/files/content",
+                params={"path": "questions.pdf"},
+                headers=alice["headers"],
+            )
+            assert pdf_resp.status_code == 200, pdf_resp.text
+            pdf_body = pdf_resp.json()
+            assert pdf_body["encoding"] == "base64"
+            assert pdf_body["mime_type"] == "application/pdf"
+            assert base64.b64decode(pdf_body["content"]) == pdf_bytes

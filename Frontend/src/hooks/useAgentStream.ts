@@ -89,6 +89,14 @@ export function useAgentStream({
   const authRefreshedRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const retryTimerRef = useRef<number | null>(null);
+  const isComponentMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isComponentMountedRef.current = true;
+    return () => {
+      isComponentMountedRef.current = false;
+    };
+  }, []);
 
   // Store callbacks in refs so parent re-renders never trigger SSE reconnects
   const onCompletedRef = useRef(onCompleted);
@@ -204,11 +212,11 @@ export function useAgentStream({
         case "run.completed":
           s.clearApprovalRequired();
           s.setRunStatus("completed", event.payload.summary || "Run completed");
-          // Clear activeTurnMap atomically AFTER the post-run.completed REST message refetch commits,
-          // guarded by `isMounted` and `runId` so switching to another chat with an active run
-          // never wipes the new chat's live draft map.
+          // Clear activeTurnMap atomically AFTER the post-run.completed REST message refetch commits.
+          // Guard with isComponentMountedRef (not the runId effect's isMounted, which flips false
+          // as soon as setRunStatus("completed") causes parent to pass runId=null) plus runId.
           Promise.resolve(onCompletedRef.current?.()).finally(() => {
-            if (isMounted) {
+            if (isComponentMountedRef.current) {
               useAgentStore.getState().resetActiveTurnMap(runId);
             }
           });

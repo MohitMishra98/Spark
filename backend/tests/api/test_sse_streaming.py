@@ -272,3 +272,67 @@ async def test_sse_pg_fallback_during_idle_xread_cycles(
     assert events[1][0] == "pg-fallback-poll"
     assert events[1][1]["type"] == "run.completed"
     assert events[1][1]["payload"] == {"summary": "Completed in DB"}
+
+
+@pytest.mark.asyncio
+async def test_development_mode_uses_fakeredis_pools() -> None:
+    """Verify development mode resolves to isolated fakeredis pools sharing a FakeServer."""
+    import fakeredis
+
+    from app.redis.pools import create_configured_redis_pools
+
+    pools = await create_configured_redis_pools(
+        redis_url="redis://localhost:6379/0",
+        environment="development",
+        use_fakeredis=None,
+    )
+    try:
+        assert isinstance(pools.redis_cmd, fakeredis.FakeAsyncRedis)
+        assert isinstance(pools.redis_sse, fakeredis.FakeAsyncRedis)
+        assert pools.redis_cmd is not pools.redis_sse
+
+        entry_id = await pools.redis_cmd.xadd("run:dev-test:events", {"type": "run.queued"})
+        read_res = await pools.redis_sse.xread({"run:dev-test:events": "0-0"})
+        assert len(read_res) == 1
+        assert read_res[0][1][0][0] == entry_id
+    finally:
+        await pools.close()
+
+
+@pytest.mark.asyncio
+async def test_create_run_marks_failed_and_returns_503_on_publish_error(
+    make_test_app,
+    monkeypatch,
+) -> None:
+    """Verify initial run.queued publish failure returns 503 and does not leave a stuck queued row."""
+    app = make_test_app()
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            auth = await register_and_login(ac, email="pubfail@example.com")
+            chat_resp = await ac.post(
+                "/api/chats",
+                headers=auth["headers"],
+                json={"title": "Publish Fail Chat"},
+            )
+            assert chat_resp.status_code == 201
+            chat_id = chat_resp.json()["id"]
+
+            async def _boom(*args, **kwargs):
+                raise ConnectionError("redis unreachable")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(RedisStreamPublisher, "publish", _boom)
+                run_resp = await ac.post(
+                    f"/api/chats/{chat_id}/runs",
+                    headers=auth["headers"],
+                    json={"prompt": "trigger publish failure"},
+                )
+                assert run_resp.status_code == 503
+
+            retry_resp = await ac.post(
+                f"/api/chats/{chat_id}/runs",
+                headers=auth["headers"],
+                json={"prompt": "succeeds now"},
+            )
+            assert retry_resp.status_code == 202

@@ -8,7 +8,9 @@ supporting zero-cold-boot snapshot browsing and suspended-VM invalidation on PUT
 
 from __future__ import annotations
 
+import base64
 import os
+import posixpath
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
@@ -76,6 +78,74 @@ def _entries_to_file_nodes(
     return nodes
 
 
+def _build_tree_from_manifest(
+    file_sizes: dict[str, int],
+    rel_dir: str,
+) -> list[FileNodeDTO]:
+    """Build a nested FileNodeDTO hierarchy in a single O(N_files) pass."""
+    norm_dir = posixpath.normpath(rel_dir or ".")
+    if norm_dir in ("", "."):
+        norm_dir = "."
+    norm_dir = norm_dir.strip("/") or "."
+    prefix = "" if norm_dir == "." else norm_dir + "/"
+
+    root_nodes: list[FileNodeDTO] = []
+    dir_map: dict[str, FileNodeDTO] = {}
+
+    def _ensure_dir(dir_path: str) -> FileNodeDTO:
+        existing = dir_map.get(dir_path)
+        if existing is not None:
+            return existing
+        parent_path = dir_path.rsplit("/", 1)[0] if "/" in dir_path else ""
+        name = PurePosixPath(dir_path).name
+        node = FileNodeDTO(
+            name=name,
+            path=dir_path,
+            type="directory",
+            children=[],
+        )
+        dir_map[dir_path] = node
+        if parent_path and parent_path != norm_dir:
+            _ensure_dir(parent_path).children.append(node)
+        else:
+            root_nodes.append(node)
+        return node
+
+    for file_path, size_bytes in sorted(file_sizes.items()):
+        if prefix and not file_path.startswith(prefix):
+            continue
+        rel_subpath = file_path[len(prefix) :] if prefix else file_path
+        if not rel_subpath:
+            continue
+        parts = rel_subpath.split("/")
+        if len(parts) > 1:
+            dir_rel = "/".join(parts[:-1])
+            full_dir = f"{prefix}{dir_rel}" if prefix else dir_rel
+            parent_node = _ensure_dir(full_dir)
+            parent_list = parent_node.children
+        else:
+            parent_list = root_nodes
+
+        parent_list.append(
+            FileNodeDTO(
+                name=parts[-1],
+                path=file_path,
+                type="file",
+                size_bytes=size_bytes,
+                mime_type=guess_mime_type(file_path) or "text/plain",
+            )
+        )
+
+    def _sort_nodes(nodes: list[FileNodeDTO]) -> None:
+        nodes.sort(key=lambda n: (n.type != "directory", n.path))
+        for n in nodes:
+            if n.type == "directory" and n.children:
+                _sort_nodes(n.children)
+
+    _sort_nodes(root_nodes)
+    return root_nodes
+
+
 class SparkWorkspaceStorageAdapter:
     """
     Adapter implementing backend-api's WorkspaceStorageProtocol using a
@@ -112,7 +182,12 @@ class SparkWorkspaceStorageAdapter:
     ) -> list[FileNodeDTO]:
         """List files from stored snapshot without cold-booting suspended VMs."""
         resolve_virtual_posix_path(path or ".")
-        return await self._build_tree_recursive(str(workspace_id), path or ".")
+        ws_id = str(workspace_id)
+        rel_dir = path or "."
+        if hasattr(self.backend_storage, "list_manifest"):
+            file_sizes = await self.backend_storage.list_manifest(ws_id)
+            return _build_tree_from_manifest(file_sizes, rel_dir)
+        return await self._build_tree_recursive(ws_id, rel_dir)
 
     async def read_file(
         self,
@@ -128,6 +203,43 @@ class SparkWorkspaceStorageAdapter:
         size_bytes = len(content.encode("utf-8"))
         mime_type = guess_mime_type(path) or "text/plain"
         return content, size_bytes, mime_type
+
+    async def read_file_with_encoding(
+        self,
+        workspace_id: UUID,
+        storage_ref: str,
+        sandbox_id: Optional[str],
+        workspace_status: str,
+        path: str,
+    ) -> tuple[str, int, Optional[str], str]:
+        """
+        Read file content returning `(content, size_bytes, mime_type, encoding)`.
+        Images and non-UTF-8 binary files are returned base64-encoded so they are
+        never corrupted by UTF-8 replacement decoding.
+        """
+        resolve_virtual_posix_path(path)
+        ws_id = str(workspace_id)
+        if hasattr(self.backend_storage, "read_file_bytes"):
+            raw_bytes = await self.backend_storage.read_file_bytes(ws_id, path)
+        else:
+            text = await self.backend_storage.read_file(ws_id, path)
+            raw_bytes = text.encode("utf-8")
+
+        mime_type = guess_mime_type(path)
+        size_bytes = len(raw_bytes)
+        if mime_type and (mime_type.startswith("image/") or mime_type == "application/pdf"):
+            return base64.b64encode(raw_bytes).decode("ascii"), size_bytes, mime_type, "base64"
+
+        try:
+            text = raw_bytes.decode("utf-8")
+            return text, size_bytes, mime_type or "text/plain", "utf-8"
+        except UnicodeDecodeError:
+            return (
+                base64.b64encode(raw_bytes).decode("ascii"),
+                size_bytes,
+                mime_type or "application/octet-stream",
+                "base64",
+            )
 
     async def write_file(
         self,

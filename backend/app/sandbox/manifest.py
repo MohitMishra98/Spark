@@ -36,8 +36,25 @@ class ManifestDelta:
     mime_type: str | None = None
 
 
+_EXTRA_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".avif": "image/avif",
+    ".pdf": "application/pdf",
+}
+
+
 def guess_mime_type(file_path: str) -> str | None:
     """Infer MIME type for a workspace file path."""
+    ext = Path(file_path).suffix.lower()
+    if ext in _EXTRA_MIME_TYPES:
+        return _EXTRA_MIME_TYPES[ext]
     mime, _ = mimetypes.guess_type(file_path)
     return mime
 

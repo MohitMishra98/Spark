@@ -6,6 +6,7 @@ streaming via run_stream_events().
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any, Sequence
 
@@ -20,6 +21,17 @@ from pydantic_ai import (
     PartStartEvent,
     RunContext,
     ToolDefinition,
+)
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+    RunCancelled,
 )
 from pydantic_ai.messages import ModelMessage, TextPart, TextPartDelta
 from pydantic_ai.models import Model
@@ -157,22 +169,66 @@ def create_spark_agent(
     return agent
 
 
-async def stream_agent_turn(
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_MESSAGE_MARKERS = (
+    "service unavailable",
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "rate limit",
+    "rate_limit",
+    "limit exceeded",
+    "quota exceeded",
+    "resource_exhausted",
+    "too many requests",
+)
+
+
+def is_retryable_model_error(exc: BaseException) -> bool:
+    """
+    Return True when `exc` represents an upstream transient service-unavailable,
+    overload, or rate-limit/quota-exceeded failure worth retrying.
+    """
+    if isinstance(exc, (asyncio.CancelledError, RunCancelled)):
+        return False
+
+    if isinstance(
+        exc,
+        (
+            ModelUnavailableError,
+            ModelRateLimitError,
+            ModelQuotaExceededError,
+            ModelServerError,
+            ModelTimeoutError,
+            ModelRequestTimeout,
+            ModelConnectionError,
+        ),
+    ):
+        return True
+
+    if isinstance(exc, ModelHTTPError) and getattr(exc, "status_code", None) in _RETRYABLE_STATUS_CODES:
+        return True
+
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if isinstance(status_code, int) and status_code in _RETRYABLE_STATUS_CODES:
+        return True
+
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) in _RETRYABLE_STATUS_CODES:
+        return True
+
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _RETRYABLE_MESSAGE_MARKERS)
+
+
+async def _stream_agent_turn_once(
     agent: Agent[SparkAgentDeps, str | DeferredToolRequests],
     prompt: str | None,
     deps: SparkAgentDeps,
     message_history: Sequence[ModelMessage] | None = None,
     deferred_results: DeferredToolResults | None = None,
 ) -> tuple[str | DeferredToolRequests, list[ModelMessage], Any]:
-    """
-    Execute one streaming inference turn via `agent.run_stream_events(...)` and
-    return `(output, all_messages, usage)`.
-
-    Emits:
-    - `assistant.turn_started` ({turn_index, attempt})
-    - `assistant.delta` ({turn_index, attempt, text})
-    - `assistant.turn_completed` ({turn_index, attempt})
-    """
+    """Execute a single attempt of streaming inference via `agent.run_stream_events(...)`."""
     deps.plan_emitted_in_turn = False
     await deps.publisher.publish(
         run_id=deps.run_id,
@@ -237,3 +293,79 @@ async def stream_agent_turn(
     usage_attr = getattr(type(final_result), "usage", None)
     usage = final_result.usage if isinstance(usage_attr, property) else final_result.usage()
     return final_result.output, list(final_result.all_messages()), usage
+
+
+async def stream_agent_turn(
+    agent: Agent[SparkAgentDeps, str | DeferredToolRequests],
+    prompt: str | None,
+    deps: SparkAgentDeps,
+    message_history: Sequence[ModelMessage] | None = None,
+    deferred_results: DeferredToolResults | None = None,
+    *,
+    max_retries: int | None = None,
+    retry_delay_seconds: float | None = None,
+) -> tuple[str | DeferredToolRequests, list[ModelMessage], Any]:
+    """
+    Execute one streaming inference turn via `agent.run_stream_events(...)`,
+    retrying transient service-unavailable or rate-limit/quota errors up to
+    `max_retries` times (default 10 retries, 10s apart) before failing.
+
+    Emits:
+    - `assistant.turn_started` ({turn_index, attempt})
+    - `assistant.delta` ({turn_index, attempt, text})
+    - `assistant.turn_completed` ({turn_index, attempt})
+    """
+    resolved_max_retries = (
+        max_retries
+        if max_retries is not None
+        else int(getattr(_app_settings, "LLM_TRANSIENT_MAX_RETRIES", 10) if _app_settings else 10)
+    )
+    resolved_delay = (
+        retry_delay_seconds
+        if retry_delay_seconds is not None
+        else float(
+            getattr(_app_settings, "LLM_TRANSIENT_RETRY_DELAY_SECONDS", 10.0)
+            if _app_settings
+            else 10.0
+        )
+    )
+    base_attempt = deps.attempt
+
+    for retry_idx in range(resolved_max_retries + 1):
+        deps.attempt = base_attempt + retry_idx
+        try:
+            return await _stream_agent_turn_once(
+                agent=agent,
+                prompt=prompt,
+                deps=deps,
+                message_history=message_history,
+                deferred_results=deferred_results,
+            )
+        except Exception as exc:
+            if not is_retryable_model_error(exc):
+                raise
+            if retry_idx >= resolved_max_retries:
+                raise RuntimeError(
+                    f"Service unavailable after {resolved_max_retries} retries: {exc}"
+                ) from exc
+
+            if deps.publisher is not None:
+                delay_text = (
+                    int(resolved_delay)
+                    if float(resolved_delay).is_integer()
+                    else round(resolved_delay, 2)
+                )
+                await deps.publisher.publish(
+                    run_id=deps.run_id,
+                    event_type="agent.status",
+                    payload={
+                        "status": "executing",
+                        "message": (
+                            f"Model service unavailable or limit exceeded; retrying in "
+                            f"{delay_text}s (retry {retry_idx + 1}/{resolved_max_retries})..."
+                        ),
+                    },
+                )
+            await asyncio.sleep(resolved_delay)
+
+    raise RuntimeError("Service unavailable: retry loop exited unexpectedly.")

@@ -56,6 +56,17 @@ async def _get_owned_run(
     return run
 
 
+async def _mark_run_failed(request: Request, run_id: UUID, err_msg: str) -> None:
+    """Persist terminal failed status on a run when dispatch/queueing fails."""
+    async with session_scope(request.app.state.session_factory) as err_db:
+        failed_run = await err_db.get(AgentRun, run_id)
+        if failed_run is not None:
+            failed_run.status = "failed"
+            failed_run.summary = err_msg
+            failed_run.finished_at = datetime.now(timezone.utc)
+            await err_db.commit()
+
+
 @router.post(
     "/api/chats/{chat_id}/runs",
     response_model=RunResponse,
@@ -142,11 +153,19 @@ async def create_run(
     await db.refresh(run)
 
     # Synchronously publish run.queued BEFORE launching background execution
-    await publisher.publish(
-        run_id=run.id,
-        event_type="run.queued",
-        payload={"queued_at": run.created_at.isoformat()},
-    )
+    try:
+        await publisher.publish(
+            run_id=run.id,
+            event_type="run.queued",
+            payload={"queued_at": run.created_at.isoformat()},
+        )
+    except Exception as exc:
+        err_msg = f"Failed to queue run event stream: {exc}"
+        await _mark_run_failed(request, run.id, err_msg)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to queue agent run event stream.",
+        ) from exc
 
     ctx = RunExecutionContext(
         run_id=run.id,
@@ -163,18 +182,15 @@ async def create_run(
         await runner.start_run(ctx)
     except Exception as exc:
         err_msg = f"Failed to start run execution: {exc}"
-        async with session_scope(request.app.state.session_factory) as err_db:
-            failed_run = await err_db.get(AgentRun, run.id)
-            if failed_run is not None:
-                failed_run.status = "failed"
-                failed_run.summary = err_msg
-                failed_run.finished_at = datetime.now(timezone.utc)
-                await err_db.commit()
-        await publisher.publish(
-            run_id=run.id,
-            event_type="run.failed",
-            payload={"error": err_msg},
-        )
+        await _mark_run_failed(request, run.id, err_msg)
+        try:
+            await publisher.publish(
+                run_id=run.id,
+                event_type="run.failed",
+                payload={"error": err_msg},
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to dispatch agent run.",

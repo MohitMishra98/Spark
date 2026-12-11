@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -82,6 +83,9 @@ def _sanitized_sandbox_env(workspace_root: Path) -> dict[str, str]:
     env["HOME"] = str(workspace_root)
     env["WORKSPACE"] = str(workspace_root)
     env["USER"] = "sparkuser"
+    cache_root = Path(tempfile.gettempdir()) / "spark_sandbox_cache"
+    env.setdefault("PIP_CACHE_DIR", str(cache_root / "pip"))
+    env.setdefault("MPLCONFIGDIR", str(cache_root / "matplotlib"))
     return env
 
 

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from pydantic_ai import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.exceptions import ModelAuthenticationError, ModelRateLimitError, ModelUnavailableError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -149,3 +150,125 @@ async def test_stream_agent_turn_emits_deltas_inline_plan_and_deferred_requests(
         deferred_results=deferred,
     )
     assert output2 == "All done!"
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_turn_retries_transient_errors_up_to_10_times_with_10s_delay(
+    monkeypatch,
+) -> None:
+    """Transient 503/rate-limit errors retry 10 times with 10s waits and bump attempt."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("app.agent.pydantic_agent.asyncio.sleep", fake_sleep)
+
+    attempts_seen = {"n": 0}
+
+    async def stream_fn(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts_seen["n"] += 1
+        if attempts_seen["n"] <= 10:
+            raise ModelUnavailableError("gemini", "503 high demand", body="high demand")
+        yield "Recovered on 10th retry!"
+
+    agent = create_spark_agent(FunctionModel(stream_function=stream_fn))
+    pub = RecordingPublisher()
+    deps = SparkAgentDeps(
+        run_id="run-retry-ok",
+        chat_id="chat-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        publisher=pub,
+        turn_index=0,
+        attempt=1,
+    )
+
+    output, _, _ = await stream_agent_turn(agent=agent, prompt="hi", deps=deps)
+    assert output == "Recovered on 10th retry!"
+    assert attempts_seen["n"] == 11
+    assert sleep_calls == [10.0] * 10
+    deltas = [e for e in pub.events if e["type"] == "assistant.delta"]
+    assert deltas[-1]["payload"]["attempt"] == 11
+    retry_statuses = [
+        e for e in pub.events
+        if e["type"] == "agent.status" and "retrying in 10s" in e["payload"]["message"]
+    ]
+    assert len(retry_statuses) == 10
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_turn_fails_after_10_transient_retries(monkeypatch) -> None:
+    """After 10 retries (11 attempts total), raises service unavailable error."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("app.agent.pydantic_agent.asyncio.sleep", fake_sleep)
+
+    attempts_seen = {"n": 0}
+
+    async def stream_fn(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        attempts_seen["n"] += 1
+        raise ModelRateLimitError("gemini", "limit exceeded", body="limit exceeded")
+        yield ""  # pragma: no cover
+
+    agent = create_spark_agent(FunctionModel(stream_function=stream_fn))
+    pub = RecordingPublisher()
+    deps = SparkAgentDeps(
+        run_id="run-retry-fail",
+        chat_id="chat-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        publisher=pub,
+        turn_index=0,
+        attempt=1,
+    )
+
+    with pytest.raises(RuntimeError, match="Service unavailable after 10 retries"):
+        await stream_agent_turn(agent=agent, prompt="hi", deps=deps)
+
+    assert attempts_seen["n"] == 11
+    assert sleep_calls == [10.0] * 10
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_turn_does_not_retry_non_transient_errors(monkeypatch) -> None:
+    """Non-transient errors like 401 auth failure propagate immediately without sleeping."""
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("app.agent.pydantic_agent.asyncio.sleep", fake_sleep)
+
+    async def stream_fn(
+        messages: list[ModelMessage],
+        info: AgentInfo,
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        raise ModelAuthenticationError("gemini", "invalid key", body="invalid key")
+        yield ""  # pragma: no cover
+
+    agent = create_spark_agent(FunctionModel(stream_function=stream_fn))
+    pub = RecordingPublisher()
+    deps = SparkAgentDeps(
+        run_id="run-auth-fail",
+        chat_id="chat-1",
+        workspace_id="ws-1",
+        user_id="user-1",
+        publisher=pub,
+        turn_index=0,
+        attempt=1,
+    )
+
+    with pytest.raises(ModelAuthenticationError):
+        await stream_agent_turn(agent=agent, prompt="hi", deps=deps)
+
+    assert sleep_calls == []

@@ -114,8 +114,9 @@ export const useAgentStore = create<AgentStoreState>((set) => ({
       activeRunId: runId,
       runStatus: runId ? status : "idle",
       statusMessage: runId ? "Run queued" : "",
+      activeTurnMap: {},
       lastError: null,
-      toolCards: runId ? [] : [],
+      toolCards: [],
       pendingApproval: null,
     }),
 

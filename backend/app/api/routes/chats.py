@@ -292,13 +292,23 @@ async def read_chat_file_content(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     try:
-        content, size_bytes, mime_type = await storage.read_file(
-            workspace_id=workspace.id,
-            storage_ref=workspace.storage_ref,
-            sandbox_id=workspace.sandbox_id,
-            workspace_status=workspace.status,
-            path=rel_path,
-        )
+        if hasattr(storage, "read_file_with_encoding"):
+            content, size_bytes, mime_type, encoding = await storage.read_file_with_encoding(
+                workspace_id=workspace.id,
+                storage_ref=workspace.storage_ref,
+                sandbox_id=workspace.sandbox_id,
+                workspace_status=workspace.status,
+                path=rel_path,
+            )
+        else:
+            content, size_bytes, mime_type = await storage.read_file(
+                workspace_id=workspace.id,
+                storage_ref=workspace.storage_ref,
+                sandbox_id=workspace.sandbox_id,
+                workspace_status=workspace.status,
+                path=rel_path,
+            )
+            encoding = "utf-8"
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -309,6 +319,7 @@ async def read_chat_file_content(
         workspace_id=workspace.id,
         path=rel_path,
         content=content,
+        encoding=encoding,
         size_bytes=size_bytes,
         mime_type=mime_type,
     )
